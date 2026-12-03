@@ -10,6 +10,13 @@ PROFILES = json.loads((ROOT / 'docker/images.json').read_text())
 
 
 class ImageToolTests(unittest.TestCase):
+    def found(self, pattern, text):
+        """The first match of a multiline pattern, failing clearly when there is none."""
+        match = re.search(pattern, text, re.MULTILINE)
+        if match is None:
+            self.fail(f'{pattern!r} not found')
+        return match.group(0)
+
     def test_tools_are_pinned_to_exact_versions(self):
         for pattern in (r'staticcheck@v\d+\.\d+\.\d+\b', r'eslint@\d+\.\d+\.\d+\b',
                         r'ruff==\d+\.\d+\.\d+\b', r'hypothesis==\d+\.\d+\.\d+\b'):
@@ -25,6 +32,51 @@ class ImageToolTests(unittest.TestCase):
 
     def test_python_tools_install_from_wheels(self):
         self.assertRegex(DOCKERFILE, r'--only-binary :all: hypothesis==')
+
+
+    def test_toolchains_use_the_base_debian_release(self):
+        # Go, Rust, and Node binaries are copied into the Python base; mixing Debian
+        # releases risks missing or mismatched shared libraries.
+        images = re.findall(r'^ARG \w+_IMAGE=(\S+)', DOCKERFILE, re.MULTILINE)
+        images += [spec['args']['PYTHON_IMAGE'] for spec in PROFILES.values() if 'args' in spec]
+        self.assertGreaterEqual(len(images), 4)
+        for image in images:
+            self.assertIn('trixie', image)
+
+    def test_sdk_installs_only_from_the_hashed_lock(self):
+        # The SDK's own pip command (joined across line continuations) must require hashes.
+        commands = DOCKERFILE.replace('\\\n', ' ')
+        install = self.found(r'venv/bin/pip install[^&\n]*-r /tmp/requirements-controller\.txt', commands)
+        self.assertIn('--require-hashes', install)
+        self.assertNotRegex(DOCKERFILE, r'openai==')  # one pin, in requirements-controller.in
+        pin = self.found(r'^openai==\S+', (ROOT / 'requirements-controller.in').read_text())
+        entry = self.found(rf'^{re.escape(pin)} \\\n(?:\s+--hash=sha256:[0-9a-f]{{64}}.*\n)+',
+                           (ROOT / 'requirements-controller.txt').read_text())
+        self.assertIn('--hash=sha256:', entry)
+
+    def test_agent_is_copied_only_into_the_compose_target(self):
+        # Copying it into base would rebuild every language image whenever it changes.
+        stages = re.split(r'^(?=FROM )', DOCKERFILE, flags=re.MULTILINE)
+        with_agent = [(re.match(r'FROM \S+(?: AS (\S+))?', stage).group(1) or 'unnamed')
+                      for stage in stages if stage.startswith('FROM ') and 'agent.py /opt/sandbox' in stage]
+        self.assertEqual(with_agent, ['sandbox'])
+
+    def test_readme_toolchain_table_matches_the_pins(self):
+        readme = (ROOT / 'README.md').read_text()
+        def pinned(pattern, text=DOCKERFILE):
+            return re.search(pattern, self.found(pattern, text)).group(1)
+        rows = {
+            'go': ['Go ' + pinned(r'golang:([\d.]+)'), 'Staticcheck v' + pinned(r'staticcheck@v([\d.]+)')],
+            'rust': ['Rust ' + pinned(r'rust:([\d.]+)')],
+            'node': ['Node.js ' + pinned(r'node:([\d.]+)'), 'ESLint ' + pinned(r'eslint@([\d.]+)')],
+        }
+        for profile in ('python313', 'python314'):
+            rows[profile] = ['Python ' + pinned(r'python:([\d.]+)', PROFILES[profile]['args']['PYTHON_IMAGE']),
+                             'Ruff ' + pinned(r'ruff==([\d.]+)'), 'Hypothesis ' + pinned(r'hypothesis==([\d.]+)')]
+        for profile, expected in rows.items():
+            row = self.found(rf'^\| `{profile}` \|.*$', readme)
+            for text in expected:
+                self.assertIn(text, row, profile)
 
 
 if __name__ == '__main__':

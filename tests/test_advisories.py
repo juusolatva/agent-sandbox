@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tarfile
@@ -316,8 +317,12 @@ class AdvisoryTests(unittest.TestCase):
         advisories.fetch(nested, ('Go',), opener({'Go': database_bytes()}))
         self.assertEqual(advisories.verify_snapshot(nested)[1], ['Go'])
 
-    @unittest.skipUnless(shutil.which('osv-scanner'), 'osv-scanner is not installed')
     def test_real_scanner_finds_advisory_from_snapshot_only(self):
+        if not shutil.which('osv-scanner'):
+            # CI installs a pinned scanner and sets this, so the contract test cannot skip silently.
+            if os.environ.get('SANDBOX_REQUIRE_OSV_SCANNER') == '1':
+                self.fail('SANDBOX_REQUIRE_OSV_SCANNER=1 but osv-scanner is not on PATH')
+            self.skipTest('osv-scanner is not installed')
         self.fetch('Go')
         project = self.directory / 'project'
         project.mkdir()

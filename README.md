@@ -385,7 +385,9 @@ has zero internet or LAN access while still reaching your local inference
 server. The proxy is limited to 16 concurrent connections and small CPU, memory
 and PID limits. Because one container serves every action, the loop kills all
 processes left by an earlier action (`SANDBOX_REAP_STRAYS=1`) before and after
-each command:
+each command. `agent.py` and its `openai` SDK run from a separate virtualenv
+(`/opt/sandbox/venv`, installed from the hashed `requirements-controller.txt`),
+so model commands see a system Python without them:
 
 ```text
 ┌─────────────────────────────────────────┐

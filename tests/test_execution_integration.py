@@ -35,6 +35,8 @@ class FakeClient:
 
 
 @unittest.skipUnless(os.environ.get('SANDBOX_DOCKER_TESTS') == '1', 'Set SANDBOX_DOCKER_TESTS=1')
+@unittest.skipIf(os.environ.get('SANDBOX_TEST_PROFILE') not in (None, 'python313'),
+                 'Isolation boundary tests use the python313 fixture; they are the same for every profile')
 class DockerBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

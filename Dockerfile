@@ -1,26 +1,34 @@
 # syntax=docker/dockerfile:1
 ARG PYTHON_IMAGE=python:3.13.18-slim-trixie
-ARG GO_IMAGE=golang:1.27.3-bookworm
-ARG RUST_IMAGE=rust:1.99.1-slim-bookworm
-ARG NODE_IMAGE=node:24.22.1-bookworm-slim
+# Toolchain images use the same Debian release (trixie) as the base their binaries are copied into.
+ARG GO_IMAGE=golang:1.27.3-trixie
+ARG RUST_IMAGE=rust:1.99.1-slim-trixie
+ARG NODE_IMAGE=node:24.22.1-trixie-slim
 FROM ${GO_IMAGE} AS go-source
 FROM ${RUST_IMAGE} AS rust-source
 FROM ${NODE_IMAGE} AS node-source
 FROM ${PYTHON_IMAGE} AS base
 # Optional CA secret supports managed build proxies without baking trust into images.
+# Legacy Compose runs agent.py in every language image (docker-compose.prepared.yml), so
+# its SDK is installed here, from the hashed controller lock, into a separate virtualenv:
+# openai and its dependencies stay out of the system Python that project code uses.
 RUN --mount=type=secret,id=proxy_ca \
+    --mount=type=bind,source=requirements-controller.txt,target=/tmp/requirements-controller.txt \
     apt-get update && apt-get install -y --no-install-recommends \
     bash build-essential ca-certificates cmake curl git jq ninja-build \
     pkg-config procps ripgrep && rm -rf /var/lib/apt/lists/* && \
     if [ -f /run/secrets/proxy_ca ]; then export PIP_CERT=/run/secrets/proxy_ca; fi && \
-    pip install --no-cache-dir --only-binary :all: openai==2.6.1 && \
+    python3 -m venv /opt/sandbox/venv && \
+    /opt/sandbox/venv/bin/pip install --no-cache-dir --require-hashes --only-binary :all: \
+        -r /tmp/requirements-controller.txt && \
+    chmod 0755 /opt/sandbox && \
     useradd -m -u 1000 -s /bin/bash agent && \
     mkdir -p /home/agent/workspace && chown -R agent:agent /home/agent
-COPY --chmod=444 agent.py /opt/sandbox/agent.py
-RUN chmod 0755 /opt/sandbox
 USER agent
 WORKDIR /home/agent/workspace
-ENTRYPOINT ["python3", "-u", "/opt/sandbox/agent.py"]
+# agent.py is not copied here, so editing it does not rebuild every language image:
+# Compose bind-mounts it, and the sandbox target below copies it.
+ENTRYPOINT ["/opt/sandbox/venv/bin/python", "-u", "/opt/sandbox/agent.py"]
 
 FROM base AS cpp
 USER root
@@ -73,3 +81,4 @@ USER agent
 
 # Preserve docker compose build's default target.
 FROM base AS sandbox
+COPY --chmod=444 agent.py /opt/sandbox/agent.py
