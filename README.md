@@ -68,7 +68,10 @@ and Cargo refuse older toolchains; npm only warns about `engines` by default.
 `sandbox.py` builds language worker images, snapshots project source, runs
 dependency preparation while networked, and verifies that the project builds and
 passes its baseline checks with `--network none` before saving a prepared state
-JSON.
+JSON. If those checks fail, no state is saved and the `agent-sandbox/prepared:<key>`
+image tag created by that attempt is removed (a tag that existed before is kept,
+because an earlier state file may still use it). Commands that read a state file
+reject one that `prepare` could not have written.
 
 ### Try a Bundled Fixture
 
@@ -171,7 +174,9 @@ supervisor (`check.py`) runs a language-specific harness (`harness.*`) as a chil
 process. The harness reads test cases on stdin and prints `answer: <value>` lines;
 the supervisor reads its output incrementally, keeps only bounded parts, compares
 every answer itself and passes only when all expected answers arrive,
-so an early exit, crash, or wrong answer fails. Build steps may compile candidate
+so an early exit, crash, or wrong answer fails. The harness reads its cases from a
+file and runs in its own process group, which is killed as soon as the harness
+exits, so leftover child processes cannot keep the check waiting. Build steps may compile candidate
 code, but only the supervisor's exit status should decide the outcome:
 
 ```bash
@@ -240,7 +245,8 @@ does not analyze reachability or establish that code is safe.
 - **Worker isolation:** Each model command runs in a fresh container with
   `--network none`, dropped capabilities, `no-new-privileges:true`, a read-only
   root filesystem, executable `/tmp` tmpfs, CPU/memory/PID limits from the
-  manifest, and a run-specific home volume removed at the end of the run.
+  manifest, and a run-specific home volume removed at the end of the run (a
+  failed removal is reported on stderr and as a `cleanup_error` event).
   Container cleanup also kills detached background descendants on exit, timeout,
   or interrupt.
 - **Protected acceptance:** Completion is accepted only after an explicit
@@ -278,7 +284,9 @@ python3 sandbox.py verify artifacts/python313.json \
 (`original.json`), which includes files that `prepare` generated or changed (such
 as lockfiles). It may not apply to a plain repository checkout. To test it, run
 the check from a working tree whose contents match `original.json`, for example
-a copy restored from that snapshot (compare against the recorded `source_hash`):
+a copy restored from that snapshot. The recorded `source_hash` cannot confirm such
+a tree: it covers the source before `prepare` ran, including empty directories
+and exact file modes, which `original.json` does not keep.
 
 ```bash
 git apply --check /path/to/artifacts/runs/RUN_ID/candidate.patch
@@ -323,9 +331,12 @@ python3 sandbox.py campaign status artifacts/my-campaign
   attempt, so with `--continue-on-failure` a target can be retried within one
   `resume` while `--max-runs` allows it. An interrupted run (Ctrl-C or SIGTERM)
   always stops the campaign with exit code `130`.
-- **State integrity & outcomes:** Writes are atomic and locked (`flock`). Version
-  2 campaigns pin the canonical SHA-256 of `prepared.json` and reject state
-  changes. `campaign resume` exits `0` only on `all_completed`; other stop
+- **State integrity & outcomes:** Writes are atomic and locked (`flock`); a
+  second `sandbox.py` process on the same campaign stops with a message naming
+  the `.lock` file. Version 2 campaigns pin the canonical SHA-256 of
+  `prepared.json` and reject state changes. Campaign, proposal, and findings files
+  are checked when loaded: an unknown campaign version or a malformed entry is
+  rejected rather than processed. `campaign resume` exits `0` only on `all_completed`; other stop
   reasons (`run_limit`, `time_budget`, `attempt_*`, `interrupted`,
   `no_eligible_targets`) exit `1`. Clean completion or a `no_finding` report is
   not a security verdict.

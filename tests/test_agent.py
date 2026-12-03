@@ -212,7 +212,7 @@ class AgentTests(unittest.TestCase):
             history += [{'role': 'assistant', 'content': '', 'tool_calls': [call]},
                         {'role': 'tool', 'tool_call_id': 'c', 'content': f'{index}' + 'x' * 3000}]
         with patch.object(agent, 'MAX_HISTORY_MESSAGES', 100), patch.object(agent, 'MAX_CONTEXT_TOKENS', 3000):
-            trimmed = agent.trim_history(history)
+            trimmed = agent.split_history(history)[0]
         self.assertEqual(trimmed[:2], history[:2])
         self.assertLess(len(trimmed), len(history))
         self.assertEqual(trimmed[-1], history[-1])
@@ -224,7 +224,7 @@ class AgentTests(unittest.TestCase):
         history = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 't'},
                    {'role': 'user', 'content': 'y' * 100000}]
         with patch.object(agent, 'MAX_CONTEXT_TOKENS', 100):
-            self.assertEqual(agent.trim_history(history), history)
+            self.assertEqual(agent.split_history(history)[0], history)
 
     def test_oversized_latest_tool_exchange_is_kept_whole(self):
         call = {'id': 'c', 'function': {'name': 'run_bash', 'arguments': '{"command":"cat big"}'}}
@@ -232,12 +232,12 @@ class AgentTests(unittest.TestCase):
                    {'role': 'assistant', 'content': '', 'tool_calls': [call]},
                    {'role': 'tool', 'tool_call_id': 'c', 'content': 'z' * 8000}]
         with patch.object(agent, 'MAX_CONTEXT_TOKENS', 2000):
-            self.assertEqual(agent.trim_history(history), history)
+            self.assertEqual(agent.split_history(history)[0], history)
 
     def test_zero_limits_disable_trimming(self):
         history = [{'role': 'user', 'content': 'x' * 100} for _ in range(50)]
         with patch.object(agent, 'MAX_HISTORY_MESSAGES', 0), patch.object(agent, 'MAX_CONTEXT_TOKENS', 0):
-            self.assertEqual(agent.trim_history(history), history)
+            self.assertEqual(agent.split_history(history)[0], history)
 
     def exchange(self, index, command, output, call_id=None):
         call_id = call_id or f'c{index}'

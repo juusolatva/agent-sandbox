@@ -305,11 +305,6 @@ def split_history(messages: list[dict], reserve_tokens: int = 0) -> tuple[list[d
     return head + rest[start:], rest[:start]
 
 
-def trim_history(messages: list[dict]) -> list[dict]:
-    """Keep system + task, then the most recent messages within the message and estimated-token limits."""
-    return split_history(messages)[0]
-
-
 def excerpt(text: str, limit: int = SUMMARY_LINE_CHARS) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit - 3] + "..."

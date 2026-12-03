@@ -11,11 +11,13 @@ import sys
 import tempfile
 import uuid
 
+import advisories
+import campaign
+
 MIN_PYTHON = (3, 13)
 ROOT = Path(__file__).resolve().parent
 PROFILES = json.loads((ROOT / 'docker/images.json').read_text())
 BASH = '/bin/bash'
-ADVISORY_ECOSYSTEMS = ('Go', 'PyPI', 'crates.io', 'npm')
 TREE_HASH_VERSION = b'sandbox-tree-v2\0'
 DEFAULT_PREPARE_TIMEOUT = 1800
 
@@ -84,6 +86,24 @@ def load_project(path):
     return config, source
 
 
+def load_state(path):
+    """Load a prepared-state file, rejecting content that prepare could not have written."""
+    record = json.loads(Path(path).read_text())
+    if not isinstance(record, dict) or any(not isinstance(record.get(k), str) for k in ('image', 'source_hash')):
+        raise ValueError(f'{path}: prepared state requires image and source_hash strings')
+    try:
+        validate_fields(record.get('config'))
+    except ValueError as exc:
+        raise ValueError(f'{path}: prepared state has an invalid config: {exc}') from None
+    verification = record['config'].get('verification')
+    if verification is not None and (
+            not isinstance(verification, dict) or set(verification) != {'source', 'command'}
+            or not all(isinstance(v, str) for v in verification.values())
+            or not isinstance(record.get('verification_hash'), str)):
+        raise ValueError(f'{path}: prepared state has an invalid verification section or hash')
+    return record
+
+
 def _record(digest, *fields):
     """Hash one length-prefixed record so file contents can never forge later records."""
     for field in fields:
@@ -120,23 +140,6 @@ def snapshot(source, destination):
             os.fchmod(out.fileno(), info.st_mode & 0o777)
         if size != info.st_size:
             raise ValueError(f'Source changed during preparation: {relative}')
-        _record(digest, b'f', name, str(info.st_mode & 0o777).encode(), content.digest())
-    return digest.hexdigest()
-
-
-def fingerprint(directory):
-    """Tree fingerprint of an existing snapshot, matching snapshot()'s return value."""
-    from execution import transfer
-    digest = hashlib.sha256(TREE_HASH_VERSION)
-    for relative, opened in transfer.walk(directory):
-        name = relative.as_posix().encode()
-        if opened is None:
-            _record(digest, b'd', name)
-            continue
-        fd, info = opened
-        content = hashlib.sha256()
-        while chunk := os.read(fd, 1 << 20):
-            content.update(chunk)
         _record(digest, b'f', name, str(info.st_mode & 0o777).encode(), content.digest())
     return digest.hexdigest()
 
@@ -181,7 +184,30 @@ def build(profile, ca=None, proxy=None):
 
 def prepare(manifest, state, ca=None, proxy=None):
     config, source = load_project(manifest)
-    base = image_id(f"agent-sandbox/{config['profile']}:stage2")
+    base_tag = f"agent-sandbox/{config['profile']}:stage2"
+    base = image_id(base_tag)
+    record, tag, existed = build_prepared(manifest, config, source, base, ca, proxy)
+    try:
+        if image_id(base_tag) != base:
+            raise ValueError('Base image changed during preparation; retry')
+        # Store state only after a genuinely offline baseline succeeds.
+        check_image(record)
+        if record['verification_hash']:
+            from execution import verify
+            code, output = verify(record)
+            if code:
+                raise ValueError(f'Protected preparation baseline failed: {output}')
+    except BaseException:
+        if not existed:  # an earlier state file may still use an image this run did not create
+            remove_image(tag)
+        raise
+    Path(state).parent.mkdir(parents=True, exist_ok=True)
+    Path(state).write_text(json.dumps(record, indent=2) + '\n')
+    print(f'Prepared and checked {record["image"]}; state saved to {state}')
+
+
+def build_prepared(manifest, config, source, base, ca=None, proxy=None):
+    """Build the prepared image; return its record, its tag, and whether the tag existed before."""
     with tempfile.TemporaryDirectory(prefix='sandbox-prepare-') as temporary:
         context = Path(temporary)
         source_hash = snapshot(source, context / 'source')
@@ -190,8 +216,7 @@ def prepare(manifest, state, ca=None, proxy=None):
             verification_source = (Path(manifest).resolve().parent / config['verification']['source']).resolve()
             verification_hash = snapshot(verification_source, context / 'verification')
         key = hashlib.sha256(json.dumps(["stage3-v1", config, source_hash, verification_hash, base], sort_keys=True).encode()).hexdigest()
-        base_tag = f"agent-sandbox/{config['profile']}:stage2"
-        lines = [f'FROM {base_tag}', 'USER root', 'RUN chmod 0755 /opt/sandbox',
+        lines = [f"FROM agent-sandbox/{config['profile']}:stage2", 'USER root', 'RUN chmod 0755 /opt/sandbox',
                  'COPY --chown=agent:agent source/ /home/agent/workspace/']
         if config.get('verification'):
             lines.append('COPY --chown=root:root verification/ /opt/sandbox/verification/')
@@ -206,25 +231,29 @@ def prepare(manifest, state, ca=None, proxy=None):
                 [BASH, '-e', '-c', trust + command]))
         (context / 'Dockerfile').write_text('\n'.join(lines) + '\n')
         tag = f'agent-sandbox/prepared:{key}'
+        existed = image_exists(tag)
         args = ['build', '-t', tag, *proxy_build_args(proxy)]
         if ca:
             args.extend(['--secret', f'id=proxy_ca,src={Path(ca).resolve()}'])
         # Project build steps are untrusted: bound them. Ending the client cancels the BuildKit job.
         docker(*args, str(context), timeout=config.get('prepare_timeout', DEFAULT_PREPARE_TIMEOUT))
-        image = image_id(tag)
-        if image_id(base_tag) != base:
-            raise ValueError('Base image changed during preparation; retry')
-    record = {'image': image, 'base': base, 'source_hash': source_hash, 'verification_hash': verification_hash, 'config': config}
-    # Store state only after a genuinely offline baseline succeeds.
-    check_image(record)
-    if verification_hash:
-        from execution import verify
-        code, output = verify(record)
-        if code:
-            raise ValueError(f'Protected preparation baseline failed: {output}')
-    Path(state).parent.mkdir(parents=True, exist_ok=True)
-    Path(state).write_text(json.dumps(record, indent=2) + '\n')
-    print(f'Prepared and checked {image}; state saved to {state}')
+        record = {'image': image_id(tag), 'base': base, 'source_hash': source_hash,
+                  'verification_hash': verification_hash, 'config': config}
+    return record, tag, existed
+
+
+def image_exists(tag):
+    return subprocess.run(['docker', 'image', 'inspect', tag], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, check=False).returncode == 0
+
+
+def remove_image(tag):
+    """Untag an image whose preparation failed, warning instead of failing if Docker refuses."""
+    result = subprocess.run(['docker', 'image', 'rm', tag], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True, check=False)
+    if result.returncode:
+        print(f'[!] Could not remove failed preparation image {tag}: {result.stderr.strip()[:500]}',
+              file=sys.stderr)
 
 
 def check_image(record):
@@ -250,44 +279,30 @@ def interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def main():
-    if sys.version_info < MIN_PYTHON:
-        raise SystemExit(f'sandbox.py requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer; '
-                         f'found {sys.version_info[0]}.{sys.version_info[1]}')
-    import signal
-    signal.signal(signal.SIGTERM, interrupt)
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest='command', required=True)
-    build_parser = commands.add_parser('build')
-    build_parser.add_argument('profile', choices=PROFILES)
-    build_parser.add_argument('--ca', help='Optional combined CA bundle for build proxy trust')
-    build_parser.add_argument('--proxy', help='Credential-free http(s) proxy for build steps')
-    prepare_parser = commands.add_parser('prepare')
-    prepare_parser.add_argument('manifest')
-    prepare_parser.add_argument('--state', required=True)
-    prepare_parser.add_argument('--ca')
-    prepare_parser.add_argument('--proxy', help='Credential-free http(s) proxy for preparation')
-    run_parser = commands.add_parser('run')
-    run_parser.add_argument('state')
-    run_parser.add_argument('task')
-    run_parser.add_argument('--artifacts', default='artifacts/runs')
-    run_parser.add_argument('--base-url', default=os.environ.get('OPENAI_BASE_URL'))
-    run_parser.add_argument('--text-actions', action='store_true', help='Use explicit XML actions without native tools')
-    run_parser.add_argument('--model', default=os.environ.get('LLM_MODEL'))
-    run_parser.add_argument('--steps', type=int, default=20)
-    run_parser.add_argument('--timeout', type=float, default=1800)
-    run_parser.add_argument('--command-timeout', type=float,
-                            help='Seconds per model command (default: the manifest timeout)')
+def inference_options():
+    """Options shared by `run` and `campaign resume`."""
+    options = argparse.ArgumentParser(add_help=False)
+    options.add_argument('--base-url', default=os.environ.get('OPENAI_BASE_URL'))
+    options.add_argument('--model', default=os.environ.get('LLM_MODEL'))
+    options.add_argument('--text-actions', action='store_true', help='Use explicit XML actions without native tools')
+    options.add_argument('--steps', type=int, default=20)
+    options.add_argument('--timeout', type=float, default=1800, help='Seconds per run')
+    options.add_argument('--command-timeout', type=float,
+                         help='Seconds per model command (default: the manifest timeout)')
+    return options
+
+
+def add_campaign_parser(commands, inference):
     campaign_parser = commands.add_parser('campaign')
     campaign_commands = campaign_parser.add_subparsers(dest='campaign_command', required=True)
     campaign_create = campaign_commands.add_parser('create')
     campaign_create.add_argument('directory')
     campaign_create.add_argument('state')
-    campaign_create.add_argument('tasks', help='JSON array of task strings')
+    campaign_create.add_argument('tasks', help='JSON array of task strings or {task, scope, priority} objects')
     campaign_finding = campaign_commands.add_parser('finding')
     campaign_finding.add_argument('directory')
     campaign_finding.add_argument('finding', help='Operator-reviewed finding JSON')
-    campaign_run = campaign_commands.add_parser('resume')
+    campaign_run = campaign_commands.add_parser('resume', parents=[inference])
     campaign_run.add_argument('directory')
     campaign_run.add_argument('--max-runs', type=int, required=True)
     campaign_run.add_argument('--max-attempts', type=int, default=3)
@@ -301,56 +316,79 @@ def main():
     campaign_review.add_argument('target', type=int)
     campaign_review.add_argument('attempt', type=int)
     campaign_review.add_argument('finding', type=int)
-    campaign_review.add_argument('--status', required=True,
-                                 choices=['confirmed', 'suspected', 'rejected', 'blocked', 'no_finding'])
+    campaign_review.add_argument('--status', required=True, choices=campaign.FINDING_STATUSES)
     campaign_replay = campaign_commands.add_parser('replay')
     campaign_replay.add_argument('directory')
     campaign_replay.add_argument('run', help='Run artifact directory relative to campaign')
     campaign_replay.add_argument('reproducer', help='Operator-owned file containing the replay command')
     campaign_replay.add_argument('--timeout', type=float, default=600)
-    campaign_run.add_argument('--timeout', type=float, default=1800)
-    campaign_run.add_argument('--steps', type=int, default=20)
-    campaign_run.add_argument('--model', default=os.environ.get('LLM_MODEL'))
-    campaign_run.add_argument('--base-url', default=os.environ.get('OPENAI_BASE_URL'))
-    campaign_run.add_argument('--text-actions', action='store_true')
-    campaign_run.add_argument('--command-timeout', type=float,
-                              help='Seconds per model command (default: the manifest timeout)')
-    verify_parser = commands.add_parser('verify')
-    verify_parser.add_argument('state')
-    verify_parser.add_argument('--candidate')
-    check_parser = commands.add_parser('check')
-    check_parser.add_argument('state')
+
+
+def add_advisories_parser(commands):
     advisories_parser = commands.add_parser('advisories')
     advisory_commands = advisories_parser.add_subparsers(dest='advisory_command', required=True)
     advisory_fetch = advisory_commands.add_parser('fetch', help='Download a dated OSV snapshot (needs network)')
     advisory_fetch.add_argument('snapshot', help='Snapshot directory to create or update')
-    advisory_fetch.add_argument('--ecosystem', action='append', dest='ecosystems', choices=ADVISORY_ECOSYSTEMS,
+    advisory_fetch.add_argument('--ecosystem', action='append', dest='ecosystems', choices=advisories.ECOSYSTEMS,
                                 help='Repeatable; defaults to all supported ecosystems')
     advisory_scan = advisory_commands.add_parser('scan', help='Scan a prepared project offline against a snapshot')
     advisory_scan.add_argument('state')
     advisory_scan.add_argument('snapshot')
     advisory_scan.add_argument('--output', help='Write the JSON report here')
     advisory_scan.add_argument('--max-age-days', type=float, default=7)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    build_parser = commands.add_parser('build')
+    build_parser.add_argument('profile', choices=PROFILES)
+    build_parser.add_argument('--ca', help='Optional combined CA bundle for build proxy trust')
+    build_parser.add_argument('--proxy', help='Credential-free http(s) proxy for build steps')
+    prepare_parser = commands.add_parser('prepare')
+    prepare_parser.add_argument('manifest')
+    prepare_parser.add_argument('--state', required=True)
+    prepare_parser.add_argument('--ca')
+    prepare_parser.add_argument('--proxy', help='Credential-free http(s) proxy for preparation')
+    inference = inference_options()
+    run_parser = commands.add_parser('run', parents=[inference])
+    run_parser.add_argument('state')
+    run_parser.add_argument('task')
+    run_parser.add_argument('--artifacts', default='artifacts/runs')
+    add_campaign_parser(commands, inference)
+    verify_parser = commands.add_parser('verify')
+    verify_parser.add_argument('state')
+    verify_parser.add_argument('--candidate')
+    check_parser = commands.add_parser('check')
+    check_parser.add_argument('state')
+    add_advisories_parser(commands)
+    return parser
+
+
+def main():
+    if sys.version_info < MIN_PYTHON:
+        raise SystemExit(f'sandbox.py requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer; '
+                         f'found {sys.version_info[0]}.{sys.version_info[1]}')
+    import signal
+    signal.signal(signal.SIGTERM, interrupt)
+    parser = build_parser()
     args = parser.parse_args()
     try:
         run_command(args)
     except KeyboardInterrupt:
         parser.exit(130, 'Interrupted\n')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        # Input files are checked when loaded; any other exception is a bug and keeps its traceback.
         parser.exit(exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1, f'{exc}\n')
-    except (KeyError, TypeError, AttributeError) as exc:
-        # Usually a hand-edited or truncated state, campaign, or snapshot file.
-        parser.exit(1, f'Malformed input file: {type(exc).__name__}: {exc}\n')
 
 
 def run_advisories_command(args):
-    import advisories
     if args.advisory_command == 'fetch':
         metadata = advisories.fetch(args.snapshot, tuple(args.ecosystems or advisories.ECOSYSTEMS))
         print(f"Snapshot {args.snapshot} fetched at {metadata['fetched_at']}: "
               f"{', '.join(sorted(metadata['databases']))}")
         return
-    record = json.loads(Path(args.state).read_text())
+    record = load_state(args.state)
     report = advisories.scan_image(record['image'], args.snapshot, args.max_age_days)
     text = json.dumps(report, indent=2) + '\n'
     if args.output:
@@ -361,8 +399,8 @@ def run_advisories_command(args):
 
 
 def run_campaign_command(args):
-    import campaign
     if args.campaign_command == 'create':
+        load_state(args.state)  # campaign.create adds its own verification requirements
         campaign.create(args.directory, args.state, args.tasks)
     elif args.campaign_command == 'status':
         print(json.dumps(campaign.status(args.directory), indent=2))
@@ -383,7 +421,7 @@ def run_campaign_command(args):
 
 def run_verify_command(args):
     from execution import transfer, verify
-    record = json.loads(Path(args.state).read_text())
+    record = load_state(args.state)
     candidate = None
     if args.candidate:
         # Bound the read before parsing: the candidate file's contents are untrusted.
@@ -396,7 +434,7 @@ def run_verify_command(args):
 
 def run_controller_command(args):
     from controller import run
-    record = json.loads(Path(args.state).read_text())
+    record = load_state(args.state)
     outcome = run(record, args.task, args.artifacts, args.base_url,
                   args.model, args.steps, args.timeout, text_actions=args.text_actions,
                   command_timeout=args.command_timeout)
@@ -415,7 +453,7 @@ def run_command(args):
     elif args.command == 'verify':
         run_verify_command(args)
     elif args.command == 'check':
-        check_image(json.loads(Path(args.state).read_text()))
+        check_image(load_state(args.state))
     else:
         run_controller_command(args)
 

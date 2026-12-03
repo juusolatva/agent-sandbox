@@ -19,15 +19,69 @@ REPLAY_FILE = 'replay.json'
 RUN_STATUSES = ('completed', 'failed', 'exhausted', 'interrupted')
 FINDING_FIELDS = ('title', 'location', 'root_cause', 'status', 'evidence')
 FINDING_STATUSES = ('confirmed', 'suspected', 'rejected', 'blocked', 'no_finding')
+CAMPAIGN_VERSIONS = (1, 2)  # version 1 files predate the field and have no prepared-state digest
+# Field types checked when campaign files are loaded; the tuples name the required fields.
+CAMPAIGN_TYPES = {'version': int, 'prepared_sha256': str, 'tasks': list, 'stop_reason': str}, ('tasks',)
+TARGET_TYPES = {'task': str, 'scope': str, 'priority': int, 'attempts': list, 'stalled': bool}, ('task', 'attempts')
+ATTEMPT_TYPES = ({'status': str, 'artifacts': str, 'result': (str, type(None)), 'proposals': str,
+                  'candidate_sha256': str, 'finding_ids': list, 'commands': int, 'stop_reason': str},
+                 ('status',))
+LEDGER_TYPES = {'id': str, 'identity': list, 'observations': list}, ('id', 'identity', 'observations')
+PROPOSAL_TYPES = {'id': str, 'title': str, 'evidence': list}, ('id', 'title', 'evidence')
 
 
 @contextlib.contextmanager
 def locked(directory):
     """Hold the campaign's exclusive, non-blocking controller lock."""
     import fcntl
-    with (Path(directory) / LOCK_FILE).open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    path = Path(directory) / LOCK_FILE
+    with path.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f'Campaign is in use by another sandbox.py process (lock held on {path})') from None
         yield
+
+
+def check_entry(entry, spec, what):
+    """Reject a loaded JSON value that is not an object with the expected field types."""
+    types, required = spec
+    if not isinstance(entry, dict) or any(key not in entry for key in required) or any(
+            key in entry and not isinstance(entry[key], kind) for key, kind in types.items()):
+        raise ValueError(f'Malformed {what}: expected an object with {", ".join(required)} '
+                         f'and fields of the recorded types')
+
+
+def load_campaign(directory):
+    """Load campaign.json, failing closed on unknown versions and malformed entries."""
+    path = Path(directory) / CAMPAIGN_FILE
+    campaign = json.loads(path.read_text())
+    check_entry(campaign, CAMPAIGN_TYPES, path)
+    version = campaign.get('version', 1)
+    if version not in CAMPAIGN_VERSIONS or (version == 2 and 'prepared_sha256' not in campaign):
+        raise ValueError(f'{path}: unsupported campaign version {version!r}')
+    for target in campaign['tasks']:
+        check_entry(target, TARGET_TYPES, f'target in {path}')
+        for attempt in target['attempts']:
+            check_entry(attempt, ATTEMPT_TYPES, f'attempt in {path}')
+    return campaign
+
+
+def load_entries(path, spec, key=None):
+    """Load a JSON list of objects (or the list under key), checking each object."""
+    data = json.loads(Path(path).read_text())
+    entries = data.get(key) if key and isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise ValueError(f'Malformed {path}: expected a list')
+    for entry in entries:
+        check_entry(entry, spec, f'entry in {path}')
+    return data
+
+
+def load_prepared(directory):
+    record = json.loads((Path(directory) / PREPARED_FILE).read_text())
+    validate_state(record)
+    return record
 
 
 def save(path, value):
@@ -55,7 +109,10 @@ def prepared_digest(record):
 
 
 def check_prepared(campaign, record):
-    """Reject a version 2 campaign whose prepared state no longer matches creation."""
+    """Reject a version 2 campaign whose prepared state no longer matches creation.
+
+    load_campaign has already rejected unknown versions, so only version 1 skips this.
+    """
     if campaign.get('version') == 2 and prepared_digest(record) != campaign['prepared_sha256']:
         raise ValueError('Campaign prepared state has changed')
 
@@ -188,6 +245,7 @@ def run_attempt(directory, path, campaign, index, launch, remaining, stall_limit
         code = launch(item, attempt_dir, remaining)
         results = list(attempt_dir.glob('*/result.json'))
         result = json.loads(results[0].read_text()) if len(results) == 1 else {}
+        result = result if isinstance(result, dict) else {}
         attempt.update(status=attempt_status(result, code), exit_code=code,
                        result=str(results[0].relative_to(directory)) if len(results) == 1 else None)
         attempt.update({key: result[key] for key, kind in STALL_FIELDS.items() if type(result.get(key)) is kind})
@@ -268,8 +326,8 @@ def resume(directory, max_runs, run_timeout, steps, base_url=None, model=None, t
     # Exclusive lock prevents concurrent controllers from claiming the same task.
     with locked(directory):
         path = directory / CAMPAIGN_FILE
-        campaign = json.loads(path.read_text())
-        record = json.loads((directory / PREPARED_FILE).read_text())
+        campaign = load_campaign(directory)
+        record = load_prepared(directory)
         check_prepared(campaign, record)
         if runner is None:
             from controller import run as runner
@@ -314,22 +372,27 @@ def validate_finding(root, finding):
 def record_finding(directory, finding):
     """Record an operator-reviewed observation, retaining duplicate reports."""
     directory = Path(directory)
-    validate_finding(directory.resolve(), finding)
     with locked(directory):
-        path = directory / 'findings.json'
-        findings = json.loads(path.read_text()) if path.exists() else []
-        identity = [finding['location'].strip(), finding['root_cause'].strip()]
-        existing = next((f for f in findings if f['identity'] == identity), None)
-        observation = {k: finding[k] for k in FINDING_FIELDS}
-        observation['recorded'] = time.time()
-        if existing:
-            existing['observations'].append(observation)
-        else:
-            existing = {'id': hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
-                        'identity': identity, 'observations': [observation]}
-            findings.append(existing)
-        save(path, findings)
-        return existing['id']
+        return append_finding(directory, finding)
+
+
+def append_finding(directory, finding):
+    """Validate and add one observation to findings.json; the caller holds the lock."""
+    validate_finding(directory.resolve(), finding)
+    path = directory / 'findings.json'
+    findings = load_entries(path, LEDGER_TYPES) if path.exists() else []
+    identity = [finding['location'].strip(), finding['root_cause'].strip()]
+    existing = next((f for f in findings if f['identity'] == identity), None)
+    observation = {k: finding[k] for k in FINDING_FIELDS}
+    observation['recorded'] = time.time()
+    if existing:
+        existing['observations'].append(observation)
+    else:
+        existing = {'id': hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+                    'identity': identity, 'observations': [observation]}
+        findings.append(existing)
+    save(path, findings)
+    return existing['id']
 
 
 def replay(directory, attempt_path, command, timeout=600, worker_class=None):
@@ -339,7 +402,7 @@ def replay(directory, attempt_path, command, timeout=600, worker_class=None):
     directory = Path(directory).resolve()
     attempt = (directory / attempt_path).resolve()
     with locked(directory):
-        campaign = json.loads((directory / CAMPAIGN_FILE).read_text())
+        campaign = load_campaign(directory)
         known = [directory / a['result'] for t in campaign['tasks'] for a in t['attempts'] if a.get('result')]
         if attempt / 'result.json' not in known:
             raise ValueError('Replay must select a recorded run artifact directory')
@@ -348,7 +411,7 @@ def replay(directory, attempt_path, command, timeout=600, worker_class=None):
         for side in ('original', 'candidate'):
             with (attempt / (side + '.json')).open('rb') as stream:
                 bundles[side] = transfer.load(stream)
-        record = json.loads((directory / PREPARED_FILE).read_text())
+        record = load_prepared(directory)
         check_prepared(campaign, record)
         if worker_class is None:
             from execution import Worker as worker_class
@@ -382,13 +445,13 @@ def replay(directory, attempt_path, command, timeout=600, worker_class=None):
 def status(directory):
     """Return recorded progress and grouped proposals without treating claims as verdicts."""
     directory = Path(directory)
-    data = json.loads((directory / CAMPAIGN_FILE).read_text())
+    data = load_campaign(directory)
     groups = {}
     for index, target in enumerate(data['tasks']):
         for number, attempt in enumerate(target['attempts']):
             if not attempt.get('proposals'):
                 continue
-            report = json.loads((directory / attempt['proposals']).read_text())
+            report = load_entries(directory / attempt['proposals'], PROPOSAL_TYPES, 'findings')
             # target/attempt/finding are exactly the indices review() expects.
             for position, finding in enumerate(report['findings']):
                 group = groups.setdefault(finding['id'], {'title': finding['title'], 'observations': []})
@@ -398,14 +461,16 @@ def status(directory):
 
 
 def review(directory, target, attempt, finding, decision):
+    """Record an operator decision on a proposal; one lock covers the read and the write."""
     directory = Path(directory)
-    data = json.loads((directory / CAMPAIGN_FILE).read_text())
-    try:
-        if min(target, attempt, finding) < 0:
-            raise IndexError
-        entry = data['tasks'][target]['attempts'][attempt]
-        report = json.loads((directory / entry['proposals']).read_text())
-        proposal = report['findings'][finding]
-    except (IndexError, KeyError) as exc:
-        raise ValueError('Select an existing target, attempt, and proposed finding') from exc
-    return record_finding(directory, dict(proposal, status=decision))
+    with locked(directory):
+        data = load_campaign(directory)
+        try:
+            if min(target, attempt, finding) < 0:
+                raise IndexError
+            entry = data['tasks'][target]['attempts'][attempt]
+            report = load_entries(directory / entry['proposals'], PROPOSAL_TYPES, 'findings')
+            proposal = report['findings'][finding]
+        except (IndexError, KeyError) as exc:
+            raise ValueError('Select an existing target, attempt, and proposed finding') from exc
+        return append_finding(directory, dict(proposal, status=decision))

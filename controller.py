@@ -15,6 +15,11 @@ import agent
 from investigation import RepetitionGuard, Stalled
 from execution import Worker, transfer, verify
 
+MAX_RESPONSE_TOKENS = 4096
+# Host code whose bytes decide how a run behaves; recorded as result.json's runtime_hash.
+RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'investigation.py', 'campaign.py',
+                 'sandbox.py', 'docker/transfer.py')
+
 
 def connect(base_url=None, model=None, timeout=120):
     if agent.OpenAI is None:
@@ -95,7 +100,7 @@ class DeadlineClient:
             if remaining <= 0:
                 raise TimeoutError('Run deadline exceeded')
             request_client = self.client.with_options(timeout=min(agent.LLM_TIMEOUT, remaining))
-            response = request_client.chat.completions.create(max_tokens=4096, **kwargs)
+            response = request_client.chat.completions.create(max_tokens=MAX_RESPONSE_TOKENS, **kwargs)
             agent.first_message(response)
             self.last_error = None  # a fallback that succeeds supersedes the native-tool error
             return response
@@ -189,6 +194,16 @@ def run_loop(session, client, model, task, steps, before, result):
     return outcome
 
 
+def runtime_hash():
+    """Hash each runtime file's name and contents with length prefixes, so no file can
+    forge the boundary to the next one."""
+    digest = hashlib.sha256(b'sandbox-runtime-v2\0')
+    for name in RUNTIME_FILES:
+        for field in (name.encode(), (Path(__file__).parent / name).read_bytes()):
+            digest.update(len(field).to_bytes(8, 'big') + field)
+    return digest.hexdigest()
+
+
 def run(record, task, artifact_root, base_url=None, model=None, steps=20, timeout=1800,
         client=None, text_actions=False, command_timeout=None):
     if steps <= 0 or timeout <= 0:
@@ -198,10 +213,8 @@ def run(record, task, artifact_root, base_url=None, model=None, steps=20, timeou
         raise ValueError('Prepare this project with protected verification before running the controller')
     evidence = Evidence(artifact_root)
     deadline = time.monotonic() + timeout
-    runtime_hash = hashlib.sha256(b''.join((Path(__file__).parent / name).read_bytes()
-        for name in ('controller.py', 'execution.py', 'agent.py', 'investigation.py', 'docker/transfer.py'))).hexdigest()
-    result = {'runtime_hash': runtime_hash, 'command_timeout': command_timeout,
-              'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': 4096,
+    result = {'runtime_hash': runtime_hash(), 'command_timeout': command_timeout,
+              'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': MAX_RESPONSE_TOKENS,
               'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
               'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False, 'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
               'verification_hash': record['verification_hash'], 'task': task, 'steps': steps,
