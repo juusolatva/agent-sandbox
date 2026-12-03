@@ -52,9 +52,14 @@ def check_entry(entry, spec, what):
     if not isinstance(entry, dict):
         raise ValueError(f'Malformed {what}: expected an object')
     missing = [key for key in required if key not in entry]
-    mistyped = [key for key, kind in types.items() if key in entry and not has_type(entry[key], kind)]
+    mistyped = mistyped_fields(entry, types)
     if missing or mistyped:
         raise ValueError(f'Malformed {what}: missing {missing or "nothing"}, wrong type {mistyped or "nothing"}')
+
+
+def mistyped_fields(entry, types):
+    present = (key for key in types if key in entry)
+    return [key for key in present if not has_type(entry[key], types[key])]
 
 
 def has_type(value, kind):
@@ -101,10 +106,11 @@ def run_file(directory, relative):
     filesystem. The controller writes these paths as runs/<target>/<attempt>/... and never
     creates links there.
     """
-    parts = Path(relative).parts  # an absolute path starts with '/', not 'runs'
-    if parts[:1] != ('runs',) or '..' in parts:
+    runs = os.path.normpath(os.path.join(directory, 'runs'))
+    path = os.path.normpath(os.path.join(directory, relative))  # absolute relative wins the join
+    if os.path.commonpath([runs, path]) != runs:
         raise ValueError(f'Recorded artifact path leaves the campaign runs directory: {relative}')
-    return Path(directory) / relative
+    return Path(path)
 
 
 def load_entries(path, spec, key=None):
