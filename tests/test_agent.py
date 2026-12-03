@@ -12,7 +12,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 # Harness tests do not require the SDK, a model server, or network access.
-with patch.dict(sys.modules, {'openai': types.SimpleNamespace(OpenAI=Mock())}):
+class FakeAPITimeoutError(Exception):
+    """Like openai.APITimeoutError: not a subclass of the built-in TimeoutError."""
+
+
+with patch.dict(sys.modules, {'openai': types.SimpleNamespace(OpenAI=Mock(), APITimeoutError=FakeAPITimeoutError)}):
     spec = importlib.util.spec_from_file_location('agent', Path(__file__).parents[1] / 'agent.py')
     agent = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(agent)
@@ -150,6 +154,29 @@ class AgentTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agent.call_llm_resilient(client, 'fake', []), (reply, True))
         self.assertNotIn('tools', client.chat.completions.create.call_args.kwargs)
+
+    def test_sdk_timeout_ends_fallback_retries(self):
+        client = Mock()
+        client.chat.completions.create.side_effect = [RuntimeError('peg-native parser'),
+                                                      FakeAPITimeoutError('Request timed out')]
+        with patch.object(agent.time, 'sleep') as sleep, \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), (None, True))
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        sleep.assert_not_called()
+
+    def test_parser_fallback_stays_in_text_mode_for_later_steps(self):
+        client = Mock()
+        reply = types.SimpleNamespace(choices=[types.SimpleNamespace(message=message('<bash>true</bash>'))])
+        done = types.SimpleNamespace(choices=[types.SimpleNamespace(message=message('<done>Reviewed</done>'))])
+        client.chat.completions.create.side_effect = [RuntimeError('peg-native parser'), reply, done]
+        with patch.object(agent, 'execute_bash', return_value=(0, 'ok')), \
+             patch.object(agent, 'check_verification_gate', return_value=(True, '')), \
+             contextlib.redirect_stdout(io.StringIO()):
+            outcome = agent.run_agent_loop(client, 'fake', 'Investigate', steps=3)
+        self.assertEqual(outcome, agent.Outcome.COMPLETED)
+        calls = client.chat.completions.create.call_args_list
+        self.assertEqual(['tools' in call.kwargs for call in calls], [True, False, False])
 
     def test_output_flood_is_drained_and_bounded(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(agent, 'WORKSPACE', directory), \

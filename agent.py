@@ -20,11 +20,15 @@ import time
 from enum import IntEnum
 
 try:
-    from openai import OpenAI
+    from openai import APITimeoutError, OpenAI
 except ModuleNotFoundError as exc:
     if exc.name != "openai":
         raise
     OpenAI = None
+    APITimeoutError = TimeoutError
+
+# The run deadline raises TimeoutError; an in-flight SDK request raises APITimeoutError.
+TIMEOUT_ERRORS = (TimeoutError, APITimeoutError)
 
 def env_number(name: str, default, cast=int, minimum=0):
     """Read a numeric setting, failing with its name instead of a bare conversion error."""
@@ -477,20 +481,38 @@ def call_llm_resilient(client: OpenAI, model: str, messages: list[dict]):
             print(f"[!] Inference API error: {err_detail[:200]}", file=sys.stderr)
             return None, False
         print(f"    [info] Native tool parser error ({err_detail[:120]}...); falling back to text mode.")
-        fallback_msgs = flatten_messages_for_fallback(messages)
-        for attempt in range(1, 4):
-            try:
-                response = client.chat.completions.create(
-                    model=model,
-                    messages=fallback_msgs,
-                )
-                return first_message(response), True
-            except Exception as retry_exc:
-                if attempt == 3 or isinstance(retry_exc, TimeoutError):
-                    print(f"[!] Fallback API error: {retry_exc}", file=sys.stderr)
-                    return None, True
-                time.sleep(1.0 * attempt)
+        return call_llm_text(client, model, messages)
+
+
+def call_llm_text(client: OpenAI, model: str, messages: list[dict]):
+    """Tool-free completion with bounded retries; a timeout ends the retries at once."""
+    fallback_msgs = flatten_messages_for_fallback(messages)
+    for attempt in range(1, 4):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=fallback_msgs,
+            )
+            return first_message(response), True
+        except Exception as retry_exc:
+            if attempt == 3 or isinstance(retry_exc, TIMEOUT_ERRORS):
+                print(f"[!] Fallback API error: {retry_exc}", file=sys.stderr)
+                return None, True
+            time.sleep(1.0 * attempt)
     return None, True
+
+
+def resilient_inference():
+    """call_llm_resilient that stays in text mode once a server needed the fallback."""
+    text_only = False
+
+    def infer(client: OpenAI, model: str, messages: list[dict]):
+        nonlocal text_only
+        if text_only:
+            return call_llm_text(client, model, messages)
+        msg, text_only = call_llm_resilient(client, model, messages)
+        return msg, text_only
+    return infer
 
 
 def first_message(response):
@@ -600,7 +622,7 @@ def run_agent_loop(client: OpenAI, model: str, task: str, *, execute=None, verif
     """Dispatch explicit actions; completion is a verified, explicit outcome."""
     execute = execute or execute_bash
     verify = verify or check_verification_gate
-    infer = infer or call_llm_resilient
+    infer = infer or resilient_inference()
     limit = MAX_ITERATIONS if steps is None else steps
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": task}]

@@ -115,9 +115,11 @@ def collect_report(directory, attempt):
     save(run.parent / PROPOSALS_FILE, report)
     attempt['proposals'] = str((run.parent / PROPOSALS_FILE).relative_to(directory))
     if isinstance(bundle, dict):
-        # Exclude report wording from progress detection: only project changes count.
+        # Exclude report wording from progress detection; finding identities are compared below.
         project = {name: entry for name, entry in bundle.items() if name != REPORT_NAME}
         attempt['candidate_sha256'] = hashlib.sha256(json.dumps(project, sort_keys=True).encode()).hexdigest()
+    # A new location/root cause is progress even when no project file changed.
+    attempt['finding_ids'] = sorted({finding['id'] for finding in report['findings']})
     return report
 
 
@@ -146,15 +148,32 @@ def attempt_status(result, code):
     return status
 
 
-def mark_stall(item, attempt, result, stall_limit):
-    """Stop retrying a target after repeated commands or unchanged candidates."""
+# Result fields copied into attempts for stall detection, with their required types.
+STALL_FIELDS = {'commands': int, 'stop_reason': str}
+
+
+def no_progress(attempts):
+    """True when every attempt hit repeated commands, or all left identical results."""
+    if all(a.get('stop_reason') == 'repeated_command' for a in attempts):
+        return True
+    signatures = {(a.get('candidate_sha256'), tuple(a.get('finding_ids', ()))) for a in attempts}
+    return all(a.get('candidate_sha256') for a in attempts) and len(signatures) == 1
+
+
+def mark_stall(item, attempt, stall_limit):
+    """Stop retrying a target whose last stall_limit counted attempts made no progress.
+
+    Attempts that ran no commands, such as inference outages, are not counted. No
+    progress means every counted attempt stopped on repeated commands, or all of them
+    left the same project files and proposed the same findings.
+    """
     if attempt['status'] == 'completed':
         return
-    hashes = [a.get('candidate_sha256') for a in item['attempts'][-stall_limit:]]
-    unchanged = len(hashes) == stall_limit and all(hashes) and len(set(hashes)) == 1
-    if result.get('stop_reason') == 'repeated_command' or unchanged:
+    # Attempts recorded before commands were counted are treated as having run some.
+    counted = [a for a in item['attempts'] if a.get('commands', 1) > 0][-stall_limit:]
+    if len(counted) == stall_limit and no_progress(counted):
         item['stalled'] = True
-        attempt['reason'] = 'Repeated command or unchanged candidates across attempts'
+        attempt['reason'] = 'No progress across attempts: repeated commands or unchanged candidates'
 
 
 def run_attempt(directory, path, campaign, index, launch, remaining, stall_limit):
@@ -171,10 +190,11 @@ def run_attempt(directory, path, campaign, index, launch, remaining, stall_limit
         result = json.loads(results[0].read_text()) if len(results) == 1 else {}
         attempt.update(status=attempt_status(result, code), exit_code=code,
                        result=str(results[0].relative_to(directory)) if len(results) == 1 else None)
+        attempt.update({key: result[key] for key, kind in STALL_FIELDS.items() if type(result.get(key)) is kind})
         if attempt['result']:
             attempt['report_status'] = collect_report(directory, attempt)['status']
         item['attempted_at'] = time.time()
-        mark_stall(item, attempt, result, stall_limit)
+        mark_stall(item, attempt, stall_limit)
     except BaseException:
         attempt.update(status='interrupted', reason='Controller interrupted during attempt')
         campaign['stop_reason'] = 'interrupted'

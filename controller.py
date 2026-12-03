@@ -97,6 +97,7 @@ class DeadlineClient:
             request_client = self.client.with_options(timeout=min(agent.LLM_TIMEOUT, remaining))
             response = request_client.chat.completions.create(max_tokens=4096, **kwargs)
             agent.first_message(response)
+            self.last_error = None  # a fallback that succeeds supersedes the native-tool error
             return response
         except Exception as exc:
             # agent.call_llm_resilient reports failures as None; keep the cause for result.json.
@@ -130,6 +131,9 @@ class RunSession:
         # Compare the complete output stream, not the truncated text shown to the model.
         digest = hashlib.sha256()
         code, output = self.worker.execute(command, timeout=self.command_timeout, digest=digest)
+        # Campaigns use this to tell an inference outage from an attempt that did work;
+        # a command refused at the run deadline never started, so it does not count.
+        self.result['commands'] += self.worker.launched
         self.repetition.observe(command, code, digest.hexdigest())
         return code, f"Exit code: {code}\n{output}"
 
@@ -146,6 +150,8 @@ class RunSession:
             msg, fallback = agent.first_message(response), True
         else:
             msg, fallback = agent.call_llm_resilient(bounded, model, messages)
+            # After a fallback the server cannot parse native tools; use text actions from now on.
+            self.text_actions = self.result['text_actions_fallback'] = fallback
         if msg is not None:
             self.evidence.event({'kind': 'assistant', 'message': msg.model_dump(), 'fallback': fallback})
         elif bounded.last_error:
@@ -195,7 +201,9 @@ def run(record, task, artifact_root, base_url=None, model=None, steps=20, timeou
     runtime_hash = hashlib.sha256(b''.join((Path(__file__).parent / name).read_bytes()
         for name in ('controller.py', 'execution.py', 'agent.py', 'investigation.py', 'docker/transfer.py'))).hexdigest()
     result = {'runtime_hash': runtime_hash, 'command_timeout': command_timeout,
-              'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': 4096, 'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
+              'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': 4096,
+              'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
+              'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False, 'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
               'verification_hash': record['verification_hash'], 'task': task, 'steps': steps,
               'timeout': timeout, 'text_actions': text_actions, 'baseline_verified': False, 'candidate_verified': False}
     evidence.save('input.json', dict(record, task=task))
