@@ -67,11 +67,7 @@ def load_campaign(directory):
     path = Path(directory) / CAMPAIGN_FILE
     campaign = json.loads(path.read_text())
     check_entry(campaign, CAMPAIGN_TYPES, path)
-    version = campaign.get('version', 1)
-    if version not in CAMPAIGN_VERSIONS:
-        raise ValueError(f'{path}: unsupported campaign version {version!r}')
-    if version == 2 and 'prepared_sha256' not in campaign:
-        raise ValueError(f'{path}: version 2 campaign lacks its prepared_sha256')
+    check_version(campaign, path)
     if not campaign['tasks']:
         raise ValueError(f'{path}: campaign has no targets')
     for target in campaign['tasks']:
@@ -79,6 +75,15 @@ def load_campaign(directory):
         for attempt in target['attempts']:
             check_attempt(attempt, path)
     return campaign
+
+
+def check_version(campaign, path):
+    """Fail closed: an unknown version must not skip the prepared-state digest check."""
+    version = campaign.get('version', 1)
+    if version not in CAMPAIGN_VERSIONS:
+        raise ValueError(f'{path}: unsupported campaign version {version!r}')
+    if version == 2 and 'prepared_sha256' not in campaign:
+        raise ValueError(f'{path}: version 2 campaign lacks its prepared_sha256')
 
 
 def check_attempt(attempt, path):
@@ -90,12 +95,16 @@ def check_attempt(attempt, path):
 
 
 def run_file(directory, relative):
-    """Resolve a run artifact path recorded in campaign.json, keeping it inside runs/."""
-    runs = (Path(directory) / 'runs').resolve()
-    path = (Path(directory) / relative).resolve()
-    if not path.is_relative_to(runs):
+    """Join a run artifact path recorded in campaign.json, keeping it inside runs/.
+
+    The check is purely lexical, so a malformed path is rejected without touching the
+    filesystem. The controller writes these paths as runs/<target>/<attempt>/... and never
+    creates links there.
+    """
+    parts = Path(relative).parts  # an absolute path starts with '/', not 'runs'
+    if parts[:1] != ('runs',) or '..' in parts:
         raise ValueError(f'Recorded artifact path leaves the campaign runs directory: {relative}')
-    return path
+    return Path(directory) / relative
 
 
 def load_entries(path, spec, key=None):
