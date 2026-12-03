@@ -7,12 +7,17 @@ a line "answer: <add(left, right)>". Success requires every expected answer, in
 order, checked here, so a candidate that exits early (even with status 0),
 crashes, or answers wrongly fails. Other output lines are ignored. Child output
 is read incrementally and only bounded parts are kept, so a noisy candidate
-cannot exhaust the supervisor's memory.
+cannot exhaust the supervisor's memory. The harness runs in its own process
+group, which is killed as soon as the harness exits, so a background process it
+started cannot hold the pipes open until the timeout.
 """
+import contextlib
 import os
 import selectors
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 CASES = [(2, 2), (-1, 1), (0, 0), (40, 2), (-7, -8), (123456, 654321), (-1000000, 999999)]
@@ -52,35 +57,58 @@ class Collector:
 
 def run_harness(harness, collector):
     """Run the harness with the cases on stdin; return its exit status (124 on timeout)."""
-    process = subprocess.Popen(harness, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE)
+    # Cases come from a file, not a pipe, so a harness that answers before reading
+    # everything cannot deadlock against a supervisor still writing its input.
+    with tempfile.TemporaryFile() as cases:
+        cases.write(''.join(f'{left} {right}\n' for left, right in CASES).encode())
+        cases.seek(0)
+        process = subprocess.Popen(harness, stdin=cases, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
     try:
-        process.stdin.write(''.join(f'{left} {right}\n' for left, right in CASES).encode())
-        process.stdin.close()
-    except BrokenPipeError:
-        pass  # The harness exited without reading; its missing answers fail the check.
-    deadline = time.monotonic() + TIMEOUT
-    try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ, collector.stdout)
-            selector.register(process.stderr, selectors.EVENT_READ, collector.stderr)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return 124
-                for key, _ in selector.select(min(remaining, 1)):
-                    chunk = os.read(key.fileobj.fileno(), 65536)
-                    if chunk:
-                        key.data(chunk)
-                    else:
-                        selector.unregister(key.fileobj)
-        collector.finish()
-        return process.wait(timeout=max(.001, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        return 124
+        finished = drain(process, collector, time.monotonic() + TIMEOUT)
     finally:
-        process.kill()
+        # The harness is not reaped before this point, so its PID (and process group ID)
+        # cannot have been reused when the group is killed.
+        kill_group(process)
         process.wait()
+        process.stdout.close()
+        process.stderr.close()
+    return process.returncode if finished else 124
+
+
+def drain(process, collector, deadline):
+    """Read both pipes until they close and the harness exits; False at the deadline."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ, collector.stdout)
+        selector.register(process.stderr, selectors.EVENT_READ, collector.stderr)
+        while selector.get_map():
+            if time.monotonic() >= deadline:
+                return False
+            if exited(process):
+                kill_group(process)  # leftover children must not keep the pipes open
+            for key, _ in selector.select(min(deadline - time.monotonic(), 1)):
+                chunk = os.read(key.fd, 65536)
+                if chunk:
+                    key.data(chunk)
+                else:
+                    selector.unregister(key.fileobj)
+    collector.finish()
+    while not exited(process):  # pipes closed, but the harness may still be running
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.01)
+    return True
+
+
+def exited(process):
+    """Whether the harness has exited, without reaping it (its PID stays reserved)."""
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def kill_group(process):
+    """Kill the harness and every process it started (they share its session)."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def main(harness):

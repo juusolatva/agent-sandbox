@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -190,6 +191,41 @@ class TransferTests(unittest.TestCase):
         self.assertIn('--read-only', args)
         self.assertNotIn('/var/run/docker.sock', ' '.join(args))
         self.assertEqual(cleanup.call_args.args[0][:3], ['docker', 'rm', '-f'])
+
+    def test_volume_cleanup_failures_are_reported(self):
+        events = []
+        worker = execution.Worker({'image': 'x', 'config': {}}, events.append)
+        worker.created = True
+        failed = subprocess.CompletedProcess([], 1, stderr='volume is in use')
+        for outcome in (failed, subprocess.TimeoutExpired('docker', 30), OSError('docker: not found')):
+            with self.subTest(outcome=type(outcome).__name__), \
+                 patch.object(execution.subprocess, 'run', side_effect=[outcome]), \
+                 patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                worker.__exit__(None, None, None)
+            self.assertIn(worker.volume, stderr.getvalue())
+            self.assertEqual(events[-1]['kind'], 'cleanup_error')
+        events.clear()
+        with patch.object(execution.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stderr='')):
+            worker.__exit__(None, None, None)
+        self.assertEqual(events, [])
+
+    def test_runtime_hash_frames_each_file(self):
+        self.assertIn('campaign.py', controller.RUNTIME_FILES)
+        self.assertIn('sandbox.py', controller.RUNTIME_FILES)
+        contents = {name: b'' for name in controller.RUNTIME_FILES}
+        def read(path):
+            return contents[path.relative_to(Path(controller.__file__).parent).as_posix()]
+        layouts = [
+            # Same bytes when contents alone are concatenated.
+            (b'ab', b''), (b'a', b'b'),
+            # Same bytes when names and contents are concatenated without lengths.
+            (b'execution.pyY', b''), (b'', b'Yexecution.py')]
+        hashes = []
+        with patch.object(Path, 'read_bytes', read):
+            for first, second in layouts:
+                contents['controller.py'], contents['execution.py'] = first, second
+                hashes.append(controller.runtime_hash())
+        self.assertEqual(len(set(hashes)), len(layouts))
 
     def test_run_refuses_unprotected_stage2_state(self):
         with self.assertRaises(ValueError):

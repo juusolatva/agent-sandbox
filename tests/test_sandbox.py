@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -53,9 +54,9 @@ class PreparationTests(unittest.TestCase):
             snapshot = Path(directory) / 'snapshot'
             first = sandbox.snapshot(source, snapshot)
             self.assertEqual([p.name for p in snapshot.iterdir()], ['main.py'])
-            self.assertEqual(first, sandbox.fingerprint(snapshot))
-            (snapshot / 'main.py').write_text('print(2)')
-            self.assertNotEqual(first, sandbox.fingerprint(snapshot))
+            self.assertEqual(first, sandbox.snapshot(snapshot, Path(directory) / 'again'))
+            (source / 'main.py').write_text('print(2)')
+            self.assertNotEqual(first, sandbox.snapshot(source, Path(directory) / 'changed'))
 
     def test_snapshot_skips_the_same_names_as_run_transfer(self):
         from execution import transfer
@@ -78,7 +79,7 @@ class PreparationTests(unittest.TestCase):
             sandbox.snapshot(source, Path(directory) / 'snapshot')
             self.assertEqual((Path(directory) / 'snapshot' / 'run.sh').stat().st_mode & 0o777, 0o755)
 
-    def test_fingerprint_distinguishes_file_boundaries(self):
+    def test_snapshot_hash_distinguishes_file_boundaries(self):
         # v1 hashed path\0mode\0data\0 records, so one file's data could encode another record.
         with tempfile.TemporaryDirectory() as directory:
             one, two = Path(directory) / 'one', Path(directory) / 'two'
@@ -89,7 +90,8 @@ class PreparationTests(unittest.TestCase):
             mode = str((one / 'b').lstat().st_mode)
             (two / 'a').write_bytes(b'x\0b\0' + mode.encode() + b'\0y')
             (two / 'a').chmod((one / 'a').stat().st_mode & 0o777)
-            self.assertNotEqual(sandbox.fingerprint(one), sandbox.fingerprint(two))
+            self.assertNotEqual(sandbox.snapshot(one, Path(directory) / 'one-copy'),
+                                sandbox.snapshot(two, Path(directory) / 'two-copy'))
 
     def test_external_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -169,9 +171,11 @@ class PreparationTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired('docker build', timeout)
                 return 'sha256:base'
             with patch.object(sandbox, 'docker', side_effect=fake_docker), \
+                 patch.object(sandbox, 'remove_image') as remove, \
                  self.assertRaises(subprocess.TimeoutExpired):
                 sandbox.prepare(manifest, state)
             self.assertFalse(state.exists())
+            remove.assert_not_called()  # a failed build creates no tag
         for value in (0, -1, True, '60'):
             with self.subTest(prepare_timeout=value), self.assertRaises(ValueError):
                 sandbox.validate_fields(dict(name='x', source='s', profile='node', check='true',
@@ -192,11 +196,43 @@ class PreparationTests(unittest.TestCase):
             manifest.write_text(json.dumps(dict(name='test', profile='python313',
                                                source='source', check='false')))
             state = Path(directory) / 'state.json'
-            with patch.object(sandbox, 'docker', return_value='sha256:base'), \
+            with patch.object(sandbox, 'docker', return_value='sha256:base') as docker, \
+                 patch.object(sandbox, 'remove_image') as remove, \
                  patch.object(sandbox, 'check_image', side_effect=ValueError('baseline failed')):
                 with self.assertRaises(ValueError):
                     sandbox.prepare(manifest, state)
             self.assertFalse(state.exists())
+            # Only this run's own tag is removed; the shared tag is never touched or moved.
+            built = next(c.args[2] for c in docker.call_args_list if c.args[0] == 'build')
+            self.assertRegex(built, r'^agent-sandbox/prepared:[0-9a-f]{64}-[0-9a-f]{12}$')
+            remove.assert_called_once_with(built)
+            self.assertFalse(any(c.args[0] == 'tag' for c in docker.call_args_list))
+
+    def test_image_cleanup_never_raises(self):
+        import subprocess
+        for outcome in (OSError('docker: not found'), subprocess.TimeoutExpired('docker', 60),
+                        subprocess.CompletedProcess([], 1, stderr='image is in use')):
+            with self.subTest(outcome=type(outcome).__name__), \
+                 patch.object(sandbox.subprocess, 'run', side_effect=[outcome]), \
+                 patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                sandbox.remove_image('agent-sandbox/prepared:x-y')
+            self.assertIn('agent-sandbox/prepared:x-y', stderr.getvalue())
+
+    def test_successful_preparation_moves_the_shared_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'source').mkdir()
+            manifest = Path(directory) / 'project.json'
+            manifest.write_text(json.dumps(dict(name='test', profile='python313', source='source', check='true')))
+            state = Path(directory) / 'state.json'
+            with patch.object(sandbox, 'docker', return_value='sha256:base') as docker, \
+                 patch.object(sandbox, 'remove_image') as remove, \
+                 patch.object(sandbox, 'check_image'), patch('builtins.print'):
+                sandbox.prepare(manifest, state)
+            built = next(c.args[2] for c in docker.call_args_list if c.args[0] == 'build')
+            shared = built.rsplit('-', 1)[0]
+            docker.assert_any_call('tag', built, shared)
+            remove.assert_called_once_with(built)
+            self.assertTrue(state.exists())
 
     def test_check_timeout_removes_its_container(self):
         import subprocess
@@ -216,8 +252,10 @@ class PreparationTests(unittest.TestCase):
             manifest.write_text(json.dumps(dict(name='test', profile='python313',
                 source='source', check='true', verification={'source':'checks', 'command':'false'})))
             with patch.object(sandbox, 'docker', return_value='sha256:base'), \
+                 patch.object(sandbox, 'remove_image') as remove, \
                  patch.object(sandbox, 'check_image'), \
                  patch('execution.verify', return_value=(1, 'protected check failed')):
                 with self.assertRaises(ValueError):
                     sandbox.prepare(manifest, root / 'state.json')
             self.assertFalse((root / 'state.json').exists())
+            remove.assert_called_once()

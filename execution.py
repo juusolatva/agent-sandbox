@@ -6,6 +6,7 @@ from pathlib import Path
 import selectors
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -133,8 +134,22 @@ class Worker:
 
     def __exit__(self, *exc):
         if self.created:
-            subprocess.run(['docker', 'volume', 'rm', '-f', self.volume], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            self.remove_volume()
+
+    def remove_volume(self):
+        """Remove the run's home volume; report a leaked volume instead of hiding it."""
+        try:
+            result = subprocess.run(['docker', 'volume', 'rm', '-f', self.volume], check=False,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30)
+            error = result.stderr.strip() if result.returncode else ''
+        except subprocess.TimeoutExpired:
+            error = 'timed out after 30 seconds'
+        except OSError as exc:  # raising here would hide the exception leaving the with block
+            error = f'could not run docker: {exc}'
+        if error:
+            message = f'Could not remove Docker volume {self.volume}: {error[:500]}'
+            print(f'[!] {message}', file=sys.stderr)
+            self.events({'kind': 'cleanup_error', 'error': message})
 
     def execute(self, command, *, readonly=False, transfer=None, payload=None, limit=8000, timeout=None,
                 digest=None, details=None):

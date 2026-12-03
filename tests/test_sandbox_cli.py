@@ -26,7 +26,13 @@ class CliTests(unittest.TestCase):
         self.directory = Path(tempfile.mkdtemp(prefix='sandbox-cli-'))
         self.addCleanup(lambda: __import__('shutil').rmtree(self.directory, ignore_errors=True))
         self.state = self.directory / 'state.json'
-        self.state.write_text(json.dumps({'image': 'sha256:fixture'}))
+        self.record = {'image': 'sha256:fixture', 'base': 'sha256:base', 'source_hash': 's',
+                       'verification_hash': None,
+                       'config': {'name': 'fixture', 'source': '.', 'profile': 'python313', 'check': 'true'}}
+        self.state.write_text(json.dumps(self.record))
+        self.camp = self.directory / 'camp'  # a campaign directory with its prepared.json
+        self.camp.mkdir()
+        (self.camp / 'prepared.json').write_text(json.dumps(self.record))
 
     def invoke(self, *argv):
         """Run main() with argv; return (exit code, stdout, stderr). Exit code is None without SystemExit."""
@@ -53,7 +59,7 @@ class CliTests(unittest.TestCase):
                                         'http://proxy.internal:3128')
         with patch.object(sandbox, 'check_image') as check:
             self.invoke('check', str(self.state))
-        check.assert_called_once_with({'image': 'sha256:fixture'})
+        check.assert_called_once_with(self.record)
 
     def test_unknown_profile_is_rejected_by_parser(self):
         with patch.object(sandbox, 'build') as build:
@@ -79,10 +85,10 @@ class CliTests(unittest.TestCase):
         with patch.object(execution, 'verify', return_value=(4, 'checks failed')) as verify:
             code, stdout, _ = self.invoke('verify', str(self.state), '--candidate', str(candidate))
         self.assertEqual((code, stdout), (4, 'checks failed\n'))
-        verify.assert_called_once_with({'image': 'sha256:fixture'}, bundle)
+        verify.assert_called_once_with(self.record, bundle)
         with patch.object(execution, 'verify', return_value=(0, 'ok')) as verify:
             self.assertEqual(self.invoke('verify', str(self.state))[0], 0)
-        verify.assert_called_once_with({'image': 'sha256:fixture'}, None)
+        verify.assert_called_once_with(self.record, None)
 
     def test_verify_rejects_invalid_candidate_before_verification(self):
         candidate = self.directory / 'candidate.json'
@@ -98,40 +104,66 @@ class CliTests(unittest.TestCase):
                                      '--base-url', 'http://127.0.0.1:1234/v1', '--steps', '5',
                                      '--timeout', '60', '--text-actions', '--command-timeout', '45')
         self.assertEqual(code, 2)
-        run.assert_called_once_with({'image': 'sha256:fixture'}, 'Find bugs', 'out', 'http://127.0.0.1:1234/v1',
+        run.assert_called_once_with(self.record, 'Find bugs', 'out', 'http://127.0.0.1:1234/v1',
                                     'm', 5, 60.0, text_actions=True, command_timeout=45.0)
 
     def test_run_defaults(self):
         with patch.object(controller, 'run', return_value=0) as run:
             self.invoke('run', str(self.state), 'task')
-        run.assert_called_once_with({'image': 'sha256:fixture'}, 'task', 'artifacts/runs', None, None, 20, 1800.0,
+        run.assert_called_once_with(self.record, 'task', 'artifacts/runs', None, None, 20, 1800.0,
                                     text_actions=False, command_timeout=None)
 
     def test_campaign_resume_passes_every_limit(self):
         with patch.object(campaign, 'resume', return_value='time_budget') as resume:
-            code, stdout, _ = self.invoke('campaign', 'resume', 'camp', '--max-runs', '4', '--max-attempts', '2',
+            code, stdout, _ = self.invoke('campaign', 'resume', str(self.camp), '--max-runs', '4', '--max-attempts', '2',
                                           '--budget', '90', '--continue-on-failure', '--stall-limit', '3',
                                           '--timeout', '30', '--steps', '7', '--model', 'm', '--text-actions',
                                           '--command-timeout', '20')
         self.assertEqual(code, 1)
         self.assertIn('Campaign stopped: time_budget', stdout)
-        resume.assert_called_once_with('camp', 4, 30.0, 7, None, 'm', True, max_attempts=2, budget=90.0,
+        resume.assert_called_once_with(str(self.camp), 4, 30.0, 7, None, 'm', True, max_attempts=2, budget=90.0,
                                        continue_on_failure=True, stall_limit=3, command_timeout=20.0)
 
     def test_campaign_resume_succeeds_only_when_all_completed(self):
         with patch.object(campaign, 'resume', return_value='all_completed') as resume:
-            self.assertEqual(self.invoke('campaign', 'resume', 'camp', '--max-runs', '1')[0], 0)
-        resume.assert_called_once_with('camp', 1, 1800.0, 20, None, None, False, max_attempts=3, budget=None,
+            self.assertEqual(self.invoke('campaign', 'resume', str(self.camp), '--max-runs', '1')[0], 0)
+        resume.assert_called_once_with(str(self.camp), 1, 1800.0, 20, None, None, False, max_attempts=3, budget=None,
                                        continue_on_failure=False, stall_limit=2, command_timeout=None)
 
     def test_interrupts_and_malformed_state_exit_cleanly(self):
         with patch.object(controller, 'run', side_effect=KeyboardInterrupt):
             code, _, stderr = self.invoke('run', str(self.state), 'task')
         self.assertEqual(code, 130)
-        with patch.object(controller, 'run', side_effect=KeyError('config')):
-            code, _, stderr = self.invoke('run', str(self.state), 'task')
+        for content in ('{"image": "sha256:x"}', '[]', '{', json.dumps(dict(self.record, config={}))):
+            self.state.write_text(content)
+            with self.subTest(state=content), patch.object(controller, 'run') as run:
+                code, _, stderr = self.invoke('run', str(self.state), 'task')
+            self.assertEqual(code, 1)
+            self.assertTrue(stderr.strip())
+            run.assert_not_called()
+
+    def test_blank_verification_fields_are_rejected(self):
+        # Blank fields would let protected verification pass without running anything.
+        for verification in ({'source': 'checks', 'command': ' '}, {'source': '', 'command': 'true'}):
+            config = dict(self.record['config'], verification=verification)
+            self.state.write_text(json.dumps(dict(self.record, config=config, verification_hash='v')))
+            with self.subTest(verification=verification), patch.object(execution, 'verify') as verify:
+                code, _, stderr = self.invoke('verify', str(self.state))
+            self.assertEqual(code, 1)
+            self.assertIn('nonempty', stderr)
+            verify.assert_not_called()
+
+    def test_campaign_commands_check_the_campaign_state(self):
+        (self.camp / 'prepared.json').write_text('{"image": "sha256:x"}')
+        with patch.object(campaign, 'resume') as resume:
+            code, _, _ = self.invoke('campaign', 'resume', str(self.camp), '--max-runs', '1')
         self.assertEqual(code, 1)
-        self.assertIn('Malformed input file', stderr)
+        resume.assert_not_called()
+
+    def test_internal_errors_keep_their_traceback(self):
+        # Programming errors must not be reported as a bad input file.
+        with patch.object(controller, 'run', side_effect=KeyError('config')), self.assertRaises(KeyError):
+            self.invoke('run', str(self.state), 'task')
 
     def test_bad_agent_environment_does_not_break_unrelated_commands(self):
         import sys
@@ -145,8 +177,8 @@ class CliTests(unittest.TestCase):
 
     def test_campaign_create_status_review(self):
         with patch.object(campaign, 'create') as create:
-            self.invoke('campaign', 'create', 'camp', 'state.json', 'tasks.json')
-        create.assert_called_once_with('camp', 'state.json', 'tasks.json')
+            self.invoke('campaign', 'create', 'camp', str(self.state), 'tasks.json')
+        create.assert_called_once_with('camp', str(self.state), 'tasks.json')
         with patch.object(campaign, 'status', return_value={'proposed_findings': {}}):
             _, stdout, _ = self.invoke('campaign', 'status', 'camp')
         self.assertEqual(json.loads(stdout), {'proposed_findings': {}})
@@ -170,12 +202,9 @@ class CliTests(unittest.TestCase):
             self.invoke('campaign', 'finding', 'camp', str(finding))
         record.assert_called_once_with('camp', {'title': 'Overflow'})
         with patch.object(campaign, 'replay', return_value='runs/replays/x') as replay:
-            _, stdout, _ = self.invoke('campaign', 'replay', 'camp', 'runs/0/a', str(reproducer), '--timeout', '15')
+            _, stdout, _ = self.invoke('campaign', 'replay', str(self.camp), 'runs/0/a', str(reproducer), '--timeout', '15')
         self.assertEqual(stdout, 'runs/replays/x\n')
-        replay.assert_called_once_with('camp', 'runs/0/a', 'python3 -m pytest -x\n', 15.0)
-
-    def test_advisory_ecosystems_match_module(self):
-        self.assertEqual(sandbox.ADVISORY_ECOSYSTEMS, advisories.ECOSYSTEMS)
+        replay.assert_called_once_with(str(self.camp), 'runs/0/a', 'python3 -m pytest -x\n', 15.0)
 
     def test_advisories_fetch_forwards_ecosystems(self):
         metadata = {'fetched_at': 'now', 'databases': {'Go': {}}}
