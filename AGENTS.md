@@ -85,10 +85,16 @@ PREPARED_IMAGE=sha256:example LLM_HOST=host.docker.internal \
   runner.
 - Fork pull requests get no `SONAR_TOKEN`, so the SonarQube job runs the tests
   but skips the scan step.
+- `harness.yml` installs a pinned, checksum-verified `osv-scanner` and sets
+  `SANDBOX_REQUIRE_OSV_SCANNER=1`, so the real offline scanner test fails instead
+  of skipping. Its `compose` job validates both Compose files and builds the
+  Compose `sandbox` image.
+- `DockerBoundaryTests` use the `python313` fixture and skip under any other
+  `SANDBOX_TEST_PROFILE`; the isolation they test is the same for every profile.
 - SonarQube path-traversal findings on operator-supplied host CLI paths
   (`sandbox.py --output`, `sandbox.py verify --candidate`, the `campaign create`
   state and tasks files, the advisory snapshot directory, and the campaign lock
-  directory) were triaged as false positives
+  directory, plus `sandbox.load_state` and `campaign.load_prepared`) were triaged as false positives
   citing `SECURITY.md`. Sonar may describe these as "LLM-supplied" CLI arguments;
   they are typed by the operator.
 - The verification supervisor's argv (`examples/verification/check.py`, S8705
