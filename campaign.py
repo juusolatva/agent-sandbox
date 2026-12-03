@@ -148,6 +148,10 @@ def attempt_status(result, code):
     return status
 
 
+# Result fields copied into attempts for stall detection, with their required types.
+STALL_FIELDS = {'commands': int, 'stop_reason': str}
+
+
 def no_progress(attempts):
     """True when every attempt hit repeated commands, or all left identical results."""
     if all(a.get('stop_reason') == 'repeated_command' for a in attempts):
@@ -186,7 +190,7 @@ def run_attempt(directory, path, campaign, index, launch, remaining, stall_limit
         result = json.loads(results[0].read_text()) if len(results) == 1 else {}
         attempt.update(status=attempt_status(result, code), exit_code=code,
                        result=str(results[0].relative_to(directory)) if len(results) == 1 else None)
-        attempt.update({key: result[key] for key in ('commands', 'stop_reason') if key in result})
+        attempt.update({key: result[key] for key, kind in STALL_FIELDS.items() if type(result.get(key)) is kind})
         if attempt['result']:
             attempt['report_status'] = collect_report(directory, attempt)['status']
         item['attempted_at'] = time.time()

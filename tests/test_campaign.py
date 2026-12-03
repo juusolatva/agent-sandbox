@@ -234,6 +234,13 @@ class CampaignTests(unittest.TestCase):
         self.assertTrue(target['stalled'])
         self.assertEqual([a['commands'] for a in target['attempts']], [0, 0, 0, 4, 4])
 
+    def test_malformed_result_fields_are_not_copied(self):
+        from test_investigation import finding_report
+        bad = ({'commands': True, 'stop_reason': ['repeated_command']}, finding_report())
+        target = self.run_attempts([bad, bad])
+        self.assertTrue(all('commands' not in a and 'stop_reason' not in a for a in target['attempts']))
+        self.assertTrue(target['stalled'])  # unchanged candidates still count
+
     def test_new_findings_count_as_progress_without_file_changes(self):
         from test_investigation import finding_report
         reports = []
