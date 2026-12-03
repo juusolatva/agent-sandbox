@@ -100,17 +100,15 @@ def check_attempt(attempt, path):
 
 
 def run_file(directory, relative):
-    """Join a run artifact path recorded in campaign.json, keeping it inside runs/.
+    """Resolve a run artifact path recorded in campaign.json, keeping it inside runs/.
 
-    The check is purely lexical, so a malformed path is rejected without touching the
-    filesystem. The controller writes these paths as runs/<target>/<attempt>/... and never
-    creates links there.
+    Resolving also follows any symlink, so a link inside runs/ cannot point outside it.
     """
-    runs = os.path.normpath(os.path.join(directory, 'runs'))
-    path = os.path.normpath(os.path.join(directory, relative))  # absolute relative wins the join
-    if os.path.commonpath([runs, path]) != runs:
+    runs = (Path(directory) / 'runs').resolve()
+    path = (Path(directory) / relative).resolve()
+    if not path.is_relative_to(runs):
         raise ValueError(f'Recorded artifact path leaves the campaign runs directory: {relative}')
-    return Path(path)
+    return path
 
 
 def load_entries(path, spec, key=None):
