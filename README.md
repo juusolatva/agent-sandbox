@@ -68,10 +68,12 @@ and Cargo refuse older toolchains; npm only warns about `engines` by default.
 `sandbox.py` builds language worker images, snapshots project source, runs
 dependency preparation while networked, and verifies that the project builds and
 passes its baseline checks with `--network none` before saving a prepared state
-JSON. If those checks fail, no state is saved and the `agent-sandbox/prepared:<key>`
-image tag created by that attempt is removed (a tag that existed before is kept,
-because an earlier state file may still use it). Commands that read a state file
-reject one that `prepare` could not have written.
+JSON. The image is built under a tag unique to that attempt and receives the
+shared `agent-sandbox/prepared:<key>` tag only after its checks pass; a failed
+attempt removes just its own tag, so it never removes an image that an earlier or
+concurrent preparation saved state for. Commands that read a state file (including
+a campaign's `prepared.json`) reject one that `prepare` could not have written,
+such as one with blank verification fields.
 
 ### Try a Bundled Fixture
 

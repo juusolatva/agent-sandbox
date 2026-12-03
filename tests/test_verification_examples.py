@@ -1,4 +1,5 @@
 """The bundled protected checks must keep the verdict out of candidate-controlled processes."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +8,18 @@ import time
 import unittest
 
 ROOT = Path(__file__).parents[1] / 'examples/verification'
+
+
+def alive(pid, wait=5.0):
+    """Whether pid still runs after up to wait seconds (a killed orphan is reaped by init)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(.05)
+    return True
 
 
 class SupervisorTests(unittest.TestCase):
@@ -56,12 +69,16 @@ for line in sys.stdin:
 
     def test_leftover_child_cannot_hold_the_pipes_open(self):
         # A background process inheriting stdout used to keep the check waiting for TIMEOUT.
-        body = ('import subprocess, sys\n'
-                'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])\n'
-                'def add(a, b):\n    return a + b\n')
-        started = time.monotonic()
-        self.assertEqual(self.harness(body), 0)
-        self.assertLess(time.monotonic() - started, 30)
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / 'child.pid'
+            body = ('import pathlib, subprocess, sys\n'
+                    'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])\n'
+                    f'pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n'
+                    'def add(a, b):\n    return a + b\n')
+            started = time.monotonic()
+            self.assertEqual(self.harness(body), 0)
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertFalse(alive(int(pid_file.read_text())), 'the leftover child was not killed')
 
     def test_pipes_are_closed(self):
         result = self.supervise('def add(a, b):\n    return a + b\n', '-W', 'error::ResourceWarning', '-X', 'dev')

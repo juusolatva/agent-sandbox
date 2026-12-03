@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -170,7 +171,6 @@ class PreparationTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired('docker build', timeout)
                 return 'sha256:base'
             with patch.object(sandbox, 'docker', side_effect=fake_docker), \
-                 patch.object(sandbox, 'image_exists', return_value=False), \
                  patch.object(sandbox, 'remove_image') as remove, \
                  self.assertRaises(subprocess.TimeoutExpired):
                 sandbox.prepare(manifest, state)
@@ -196,18 +196,43 @@ class PreparationTests(unittest.TestCase):
             manifest.write_text(json.dumps(dict(name='test', profile='python313',
                                                source='source', check='false')))
             state = Path(directory) / 'state.json'
-            for existed in (False, True):
-                with patch.object(sandbox, 'docker', return_value='sha256:base'), \
-                     patch.object(sandbox, 'image_exists', return_value=existed), \
-                     patch.object(sandbox, 'remove_image') as remove, \
-                     patch.object(sandbox, 'check_image', side_effect=ValueError('baseline failed')):
-                    with self.subTest(existed=existed), self.assertRaises(ValueError):
-                        sandbox.prepare(manifest, state)
-                self.assertFalse(state.exists())
-                # Remove only a tag this run created; an older state file may use an existing one.
-                self.assertEqual(remove.call_count, 0 if existed else 1)
-                if not existed:
-                    self.assertTrue(remove.call_args.args[0].startswith('agent-sandbox/prepared:'))
+            with patch.object(sandbox, 'docker', return_value='sha256:base') as docker, \
+                 patch.object(sandbox, 'remove_image') as remove, \
+                 patch.object(sandbox, 'check_image', side_effect=ValueError('baseline failed')):
+                with self.assertRaises(ValueError):
+                    sandbox.prepare(manifest, state)
+            self.assertFalse(state.exists())
+            # Only this run's own tag is removed; the shared tag is never touched or moved.
+            built = next(c.args[2] for c in docker.call_args_list if c.args[0] == 'build')
+            self.assertRegex(built, r'^agent-sandbox/prepared:[0-9a-f]{64}-[0-9a-f]{12}$')
+            remove.assert_called_once_with(built)
+            self.assertFalse(any(c.args[0] == 'tag' for c in docker.call_args_list))
+
+    def test_image_cleanup_never_raises(self):
+        import subprocess
+        for outcome in (OSError('docker: not found'), subprocess.TimeoutExpired('docker', 60),
+                        subprocess.CompletedProcess([], 1, stderr='image is in use')):
+            with self.subTest(outcome=type(outcome).__name__), \
+                 patch.object(sandbox.subprocess, 'run', side_effect=[outcome]), \
+                 patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                sandbox.remove_image('agent-sandbox/prepared:x-y')
+            self.assertIn('agent-sandbox/prepared:x-y', stderr.getvalue())
+
+    def test_successful_preparation_moves_the_shared_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'source').mkdir()
+            manifest = Path(directory) / 'project.json'
+            manifest.write_text(json.dumps(dict(name='test', profile='python313', source='source', check='true')))
+            state = Path(directory) / 'state.json'
+            with patch.object(sandbox, 'docker', return_value='sha256:base') as docker, \
+                 patch.object(sandbox, 'remove_image') as remove, \
+                 patch.object(sandbox, 'check_image'), patch('builtins.print'):
+                sandbox.prepare(manifest, state)
+            built = next(c.args[2] for c in docker.call_args_list if c.args[0] == 'build')
+            shared = built.rsplit('-', 1)[0]
+            docker.assert_any_call('tag', built, shared)
+            remove.assert_called_once_with(built)
+            self.assertTrue(state.exists())
 
     def test_check_timeout_removes_its_container(self):
         import subprocess
@@ -227,7 +252,6 @@ class PreparationTests(unittest.TestCase):
             manifest.write_text(json.dumps(dict(name='test', profile='python313',
                 source='source', check='true', verification={'source':'checks', 'command':'false'})))
             with patch.object(sandbox, 'docker', return_value='sha256:base'), \
-                 patch.object(sandbox, 'image_exists', return_value=False), \
                  patch.object(sandbox, 'remove_image') as remove, \
                  patch.object(sandbox, 'check_image'), \
                  patch('execution.verify', return_value=(1, 'protected check failed')):

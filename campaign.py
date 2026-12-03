@@ -27,7 +27,10 @@ ATTEMPT_TYPES = ({'status': str, 'artifacts': str, 'result': (str, type(None)), 
                   'candidate_sha256': str, 'finding_ids': list, 'commands': int, 'stop_reason': str},
                  ('status',))
 LEDGER_TYPES = {'id': str, 'identity': list, 'observations': list}, ('id', 'identity', 'observations')
-PROPOSAL_TYPES = {'id': str, 'title': str, 'evidence': list}, ('id', 'title', 'evidence')
+PREPARED_TYPES = ({'image': str, 'verification_hash': str, 'config': dict},
+                  ('image', 'verification_hash', 'config'))
+PROPOSAL_TYPES = ({'id': str, 'title': str, 'location': str, 'root_cause': str, 'evidence': list},
+                  ('id', 'title', 'location', 'root_cause', 'evidence'))
 
 
 @contextlib.contextmanager
@@ -46,10 +49,17 @@ def locked(directory):
 def check_entry(entry, spec, what):
     """Reject a loaded JSON value that is not an object with the expected field types."""
     types, required = spec
-    if not isinstance(entry, dict) or any(key not in entry for key in required) or any(
-            key in entry and not isinstance(entry[key], kind) for key, kind in types.items()):
-        raise ValueError(f'Malformed {what}: expected an object with {", ".join(required)} '
-                         f'and fields of the recorded types')
+    if not isinstance(entry, dict):
+        raise ValueError(f'Malformed {what}: expected an object')
+    missing = [key for key in required if key not in entry]
+    mistyped = [key for key, kind in types.items() if key in entry and not has_type(entry[key], kind)]
+    if missing or mistyped:
+        raise ValueError(f'Malformed {what}: missing {missing or "nothing"}, wrong type {mistyped or "nothing"}')
+
+
+def has_type(value, kind):
+    """isinstance, except that a JSON boolean is not accepted where an integer belongs."""
+    return isinstance(value, kind) and not (isinstance(value, bool) and kind is int)
 
 
 def load_campaign(directory):
@@ -58,19 +68,42 @@ def load_campaign(directory):
     campaign = json.loads(path.read_text())
     check_entry(campaign, CAMPAIGN_TYPES, path)
     version = campaign.get('version', 1)
-    if version not in CAMPAIGN_VERSIONS or (version == 2 and 'prepared_sha256' not in campaign):
+    if version not in CAMPAIGN_VERSIONS:
         raise ValueError(f'{path}: unsupported campaign version {version!r}')
+    if version == 2 and 'prepared_sha256' not in campaign:
+        raise ValueError(f'{path}: version 2 campaign lacks its prepared_sha256')
+    if not campaign['tasks']:
+        raise ValueError(f'{path}: campaign has no targets')
     for target in campaign['tasks']:
         check_entry(target, TARGET_TYPES, f'target in {path}')
         for attempt in target['attempts']:
-            check_entry(attempt, ATTEMPT_TYPES, f'attempt in {path}')
+            check_attempt(attempt, path)
     return campaign
+
+
+def check_attempt(attempt, path):
+    check_entry(attempt, ATTEMPT_TYPES, f'attempt in {path}')
+    if attempt['status'] not in RUN_STATUSES + ('running',):
+        raise ValueError(f'{path}: unknown attempt status {attempt["status"]!r}')
+    if not all(isinstance(item, str) for item in attempt.get('finding_ids', [])):
+        raise ValueError(f'{path}: finding_ids must be strings')
+
+
+def run_file(directory, relative):
+    """Resolve a run artifact path recorded in campaign.json, keeping it inside runs/."""
+    runs = (Path(directory) / 'runs').resolve()
+    path = (Path(directory) / relative).resolve()
+    if not path.is_relative_to(runs):
+        raise ValueError(f'Recorded artifact path leaves the campaign runs directory: {relative}')
+    return path
 
 
 def load_entries(path, spec, key=None):
     """Load a JSON list of objects (or the list under key), checking each object."""
     data = json.loads(Path(path).read_text())
-    entries = data.get(key) if key and isinstance(data, dict) else data
+    if key and not isinstance(data, dict):
+        raise ValueError(f'Malformed {path}: expected an object')
+    entries = data.get(key) if key else data
     if not isinstance(entries, list):
         raise ValueError(f'Malformed {path}: expected a list')
     for entry in entries:
@@ -131,10 +164,15 @@ def parse_target(task):
 
 def validate_state(state):
     """Fail at creation, not mid-campaign, when prepared state lacks protected verification."""
-    if (not isinstance(state, dict) or not isinstance(state.get('image'), str)
-            or not isinstance(state.get('config'), dict) or not state['config'].get('verification')
-            or not isinstance(state.get('verification_hash'), str)):
-        raise ValueError('Prepared state requires image, config.verification, and verification_hash')
+    check_entry(state, PREPARED_TYPES, 'prepared state')
+    verification = state['config'].get('verification')
+    if not has_text(verification, 'source', 'command'):
+        raise ValueError('Prepared state requires a nonempty verification source and command')
+
+
+def has_text(mapping, *keys):
+    """True when mapping is an object whose keys all hold nonblank strings."""
+    return isinstance(mapping, dict) and all(isinstance(mapping.get(k), str) and mapping[k].strip() for k in keys)
 
 
 def create(directory, state_path, tasks_path):
@@ -376,11 +414,17 @@ def record_finding(directory, finding):
         return append_finding(directory, finding)
 
 
+def is_identity(value):
+    return len(value) == 2 and all(isinstance(part, str) for part in value)
+
+
 def append_finding(directory, finding):
     """Validate and add one observation to findings.json; the caller holds the lock."""
     validate_finding(directory.resolve(), finding)
     path = directory / 'findings.json'
     findings = load_entries(path, LEDGER_TYPES) if path.exists() else []
+    if not all(is_identity(f['identity']) for f in findings):
+        raise ValueError(f'Malformed {path}: each identity must be [location, root_cause]')
     identity = [finding['location'].strip(), finding['root_cause'].strip()]
     existing = next((f for f in findings if f['identity'] == identity), None)
     observation = {k: finding[k] for k in FINDING_FIELDS}
@@ -451,7 +495,7 @@ def status(directory):
         for number, attempt in enumerate(target['attempts']):
             if not attempt.get('proposals'):
                 continue
-            report = load_entries(directory / attempt['proposals'], PROPOSAL_TYPES, 'findings')
+            report = load_entries(run_file(directory, attempt['proposals']), PROPOSAL_TYPES, 'findings')
             # target/attempt/finding are exactly the indices review() expects.
             for position, finding in enumerate(report['findings']):
                 group = groups.setdefault(finding['id'], {'title': finding['title'], 'observations': []})
@@ -469,7 +513,7 @@ def review(directory, target, attempt, finding, decision):
             if min(target, attempt, finding) < 0:
                 raise IndexError
             entry = data['tasks'][target]['attempts'][attempt]
-            report = load_entries(directory / entry['proposals'], PROPOSAL_TYPES, 'findings')
+            report = load_entries(run_file(directory, entry['proposals']), PROPOSAL_TYPES, 'findings')
             proposal = report['findings'][finding]
         except (IndexError, KeyError) as exc:
             raise ValueError('Select an existing target, attempt, and proposed finding') from exc

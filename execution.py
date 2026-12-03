@@ -144,6 +144,8 @@ class Worker:
             error = result.stderr.strip() if result.returncode else ''
         except subprocess.TimeoutExpired:
             error = 'timed out after 30 seconds'
+        except OSError as exc:  # raising here would hide the exception leaving the with block
+            error = f'could not run docker: {exc}'
         if error:
             message = f'Could not remove Docker volume {self.volume}: {error[:500]}'
             print(f'[!] {message}', file=sys.stderr)

@@ -65,35 +65,44 @@ def run_harness(harness, collector):
         process = subprocess.Popen(harness, stdin=cases, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
     try:
-        return drain(process, collector, time.monotonic() + TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return 124
+        finished = drain(process, collector, time.monotonic() + TIMEOUT)
     finally:
+        # The harness is not reaped before this point, so its PID (and process group ID)
+        # cannot have been reused when the group is killed.
         kill_group(process)
         process.wait()
         process.stdout.close()
         process.stderr.close()
+    return process.returncode if finished else 124
 
 
 def drain(process, collector, deadline):
-    """Read both pipes until they close; return the exit status, or 124 at the deadline."""
+    """Read both pipes until they close and the harness exits; False at the deadline."""
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ, collector.stdout)
         selector.register(process.stderr, selectors.EVENT_READ, collector.stderr)
         while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return 124
-            if process.poll() is not None:
+            if time.monotonic() >= deadline:
+                return False
+            if exited(process):
                 kill_group(process)  # leftover children must not keep the pipes open
-            for key, _ in selector.select(min(remaining, 1)):
+            for key, _ in selector.select(min(deadline - time.monotonic(), 1)):
                 chunk = os.read(key.fd, 65536)
                 if chunk:
                     key.data(chunk)
                 else:
                     selector.unregister(key.fileobj)
     collector.finish()
-    return process.wait(timeout=max(.001, deadline - time.monotonic()))
+    while not exited(process):  # pipes closed, but the harness may still be running
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.01)
+    return True
+
+
+def exited(process):
+    """Whether the harness has exited, without reaping it (its PID stays reserved)."""
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
 def kill_group(process):

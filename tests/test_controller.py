@@ -197,7 +197,7 @@ class TransferTests(unittest.TestCase):
         worker = execution.Worker({'image': 'x', 'config': {}}, events.append)
         worker.created = True
         failed = subprocess.CompletedProcess([], 1, stderr='volume is in use')
-        for outcome in (failed, subprocess.TimeoutExpired('docker', 30)):
+        for outcome in (failed, subprocess.TimeoutExpired('docker', 30), OSError('docker: not found')):
             with self.subTest(outcome=type(outcome).__name__), \
                  patch.object(execution.subprocess, 'run', side_effect=[outcome]), \
                  patch('sys.stderr', new_callable=io.StringIO) as stderr:
@@ -215,14 +215,17 @@ class TransferTests(unittest.TestCase):
         contents = {name: b'' for name in controller.RUNTIME_FILES}
         def read(path):
             return contents[path.relative_to(Path(controller.__file__).parent).as_posix()]
+        layouts = [
+            # Same bytes when contents alone are concatenated.
+            (b'ab', b''), (b'a', b'b'),
+            # Same bytes when names and contents are concatenated without lengths.
+            (b'execution.pyY', b''), (b'', b'Yexecution.py')]
+        hashes = []
         with patch.object(Path, 'read_bytes', read):
-            first = controller.runtime_hash()
-            # Moving bytes across a file boundary changes the hash.
-            contents['controller.py'], contents['execution.py'] = b'ab', b''
-            second = controller.runtime_hash()
-            contents['controller.py'], contents['execution.py'] = b'a', b'b'
-            third = controller.runtime_hash()
-        self.assertEqual(len({first, second, third}), 3)
+            for first, second in layouts:
+                contents['controller.py'], contents['execution.py'] = first, second
+                hashes.append(controller.runtime_hash())
+        self.assertEqual(len(set(hashes)), len(layouts))
 
     def test_run_refuses_unprotected_stage2_state(self):
         with self.assertRaises(ValueError):

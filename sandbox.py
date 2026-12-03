@@ -89,19 +89,30 @@ def load_project(path):
 def load_state(path):
     """Load a prepared-state file, rejecting content that prepare could not have written."""
     record = json.loads(Path(path).read_text())
-    if not isinstance(record, dict) or any(not isinstance(record.get(k), str) for k in ('image', 'source_hash')):
+    if not isinstance(record, dict):
+        raise ValueError(f'{path}: prepared state must be a JSON object')
+    if any(not isinstance(record.get(key), str) for key in ('image', 'source_hash')):
         raise ValueError(f'{path}: prepared state requires image and source_hash strings')
     try:
         validate_fields(record.get('config'))
+        check_recorded_verification(record)
     except ValueError as exc:
-        raise ValueError(f'{path}: prepared state has an invalid config: {exc}') from None
-    verification = record['config'].get('verification')
-    if verification is not None and (
-            not isinstance(verification, dict) or set(verification) != {'source', 'command'}
-            or not all(isinstance(v, str) for v in verification.values())
-            or not isinstance(record.get('verification_hash'), str)):
-        raise ValueError(f'{path}: prepared state has an invalid verification section or hash')
+        raise ValueError(f'{path}: invalid prepared state: {exc}') from None
     return record
+
+
+def check_recorded_verification(record):
+    """A recorded verification section needs its fields and the hash prepare computed."""
+    verification = record['config'].get('verification')
+    if verification is None:
+        return
+    # Blank fields would make protected verification "pass" without running a check.
+    if not campaign.has_text(verification, 'source', 'command'):
+        raise ValueError('verification requires a nonempty source and command')
+    if set(verification) != {'source', 'command'}:
+        raise ValueError('verification has fields other than source and command')
+    if not isinstance(record.get('verification_hash'), str):
+        raise ValueError('verification_hash is missing')
 
 
 def _record(digest, *fields):
@@ -166,15 +177,21 @@ def proxy_build_args(proxy=None):
     return args
 
 
+def build_options(ca=None, proxy=None):
+    """docker build arguments for the operator's proxy and optional CA bundle."""
+    args = proxy_build_args(proxy)
+    if ca:
+        args.extend(['--secret', f'id=proxy_ca,src={Path(ca).resolve()}'])
+    return args
+
+
 def build(profile, ca=None, proxy=None):
     from execution import container_isolation_args
     spec = PROFILES[profile]
     args = ['build', '--target', spec['target'], '-t', f'agent-sandbox/{profile}:stage2',
-            *proxy_build_args(proxy)]
+            *build_options(ca, proxy)]
     for key, value in spec.get('args', {}).items():
         args.extend(['--build-arg', f'{key}={value}'])
-    if ca:
-        args.extend(['--secret', f'id=proxy_ca,src={Path(ca).resolve()}'])
     docker(*args, str(ROOT))
     image = image_id(f'agent-sandbox/{profile}:stage2')
     docker('run', '--rm', '--network', 'none', '--cap-drop', 'ALL',
@@ -183,10 +200,10 @@ def build(profile, ca=None, proxy=None):
 
 
 def prepare(manifest, state, ca=None, proxy=None):
-    config, source = load_project(manifest)
-    base_tag = f"agent-sandbox/{config['profile']}:stage2"
+    project = load_project(manifest)
+    base_tag = f"agent-sandbox/{project[0]['profile']}:stage2"
     base = image_id(base_tag)
-    record, tag, existed = build_prepared(manifest, config, source, base, ca, proxy)
+    record, tag, build_tag = build_prepared(manifest, project, base, build_options(ca, proxy))
     try:
         if image_id(base_tag) != base:
             raise ValueError('Base image changed during preparation; retry')
@@ -198,16 +215,25 @@ def prepare(manifest, state, ca=None, proxy=None):
             if code:
                 raise ValueError(f'Protected preparation baseline failed: {output}')
     except BaseException:
-        if not existed:  # an earlier state file may still use an image this run did not create
-            remove_image(tag)
+        # Only this run's own tag: the shared tag, and any state file using it, stay intact.
+        remove_image(build_tag)
         raise
+    docker('tag', build_tag, tag)
+    remove_image(build_tag)  # only untags: the image keeps the shared tag
     Path(state).parent.mkdir(parents=True, exist_ok=True)
     Path(state).write_text(json.dumps(record, indent=2) + '\n')
     print(f'Prepared and checked {record["image"]}; state saved to {state}')
 
 
-def build_prepared(manifest, config, source, base, ca=None, proxy=None):
-    """Build the prepared image; return its record, its tag, and whether the tag existed before."""
+def build_prepared(manifest, project, base, options):
+    """Build the prepared image; return its record, its shared tag, and this run's own tag.
+
+    project is load_project's (config, source); options are build_options' arguments.
+    The image is built under a tag unique to this run. prepare moves the shared tag to it
+    only after its checks pass, so a failed or concurrent preparation never removes an
+    image that another state file uses.
+    """
+    config, source = project
     with tempfile.TemporaryDirectory(prefix='sandbox-prepare-') as temporary:
         context = Path(temporary)
         source_hash = snapshot(source, context / 'source')
@@ -231,29 +257,28 @@ def build_prepared(manifest, config, source, base, ca=None, proxy=None):
                 [BASH, '-e', '-c', trust + command]))
         (context / 'Dockerfile').write_text('\n'.join(lines) + '\n')
         tag = f'agent-sandbox/prepared:{key}'
-        existed = image_exists(tag)
-        args = ['build', '-t', tag, *proxy_build_args(proxy)]
-        if ca:
-            args.extend(['--secret', f'id=proxy_ca,src={Path(ca).resolve()}'])
+        build_tag = f'{tag}-{uuid.uuid4().hex[:12]}'
+        args = ['build', '-t', build_tag, *options]
         # Project build steps are untrusted: bound them. Ending the client cancels the BuildKit job.
         docker(*args, str(context), timeout=config.get('prepare_timeout', DEFAULT_PREPARE_TIMEOUT))
-        record = {'image': image_id(tag), 'base': base, 'source_hash': source_hash,
+        record = {'image': image_id(build_tag), 'base': base, 'source_hash': source_hash,
                   'verification_hash': verification_hash, 'config': config}
-    return record, tag, existed
-
-
-def image_exists(tag):
-    return subprocess.run(['docker', 'image', 'inspect', tag], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, check=False).returncode == 0
+    return record, tag, build_tag
 
 
 def remove_image(tag):
-    """Untag an image whose preparation failed, warning instead of failing if Docker refuses."""
-    result = subprocess.run(['docker', 'image', 'rm', tag], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, text=True, check=False)
-    if result.returncode:
-        print(f'[!] Could not remove failed preparation image {tag}: {result.stderr.strip()[:500]}',
-              file=sys.stderr)
+    """Remove a tag (and its image if nothing else uses it), warning instead of failing.
+
+    Called while another exception may be propagating, so it must not raise.
+    """
+    try:
+        result = subprocess.run(['docker', 'image', 'rm', tag], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, check=False, timeout=60)
+        error = result.stderr.strip() if result.returncode else ''
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        error = str(exc)
+    if error:
+        print(f'[!] Could not remove image tag {tag}: {error[:500]}', file=sys.stderr)
 
 
 def check_image(record):
@@ -407,10 +432,12 @@ def run_campaign_command(args):
     elif args.campaign_command == 'review':
         print(campaign.review(args.directory, args.target, args.attempt, args.finding, args.status))
     elif args.campaign_command == 'replay':
+        load_state(Path(args.directory) / campaign.PREPARED_FILE)
         print(campaign.replay(args.directory, args.run, Path(args.reproducer).read_text(), args.timeout))
     elif args.campaign_command == 'finding':
         print(campaign.record_finding(args.directory, json.loads(Path(args.finding).read_text())))
     else:
+        load_state(Path(args.directory) / campaign.PREPARED_FILE)
         reason = campaign.resume(args.directory, args.max_runs, args.timeout, args.steps,
                                  args.base_url, args.model, args.text_actions, max_attempts=args.max_attempts,
                                  budget=args.budget, continue_on_failure=args.continue_on_failure,

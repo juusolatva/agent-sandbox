@@ -119,9 +119,13 @@ class CampaignTests(unittest.TestCase):
             directory = self.make(Path(tmp), ['only'])
             good = json.loads((directory / 'campaign.json').read_text())
             target = good['tasks'][0]
-            bad = [dict(good, version=3), dict(good, version='2'), {k: v for k, v in good.items() if k != 'prepared_sha256'},
-                   dict(good, tasks={}), dict(good, tasks=[dict(target, attempts=[{}])]),
-                   dict(good, tasks=[dict(target, attempts=[{'status': 'failed', 'commands': '3'}])]), []]
+            def attempts(*entries):
+                return dict(good, tasks=[dict(target, attempts=list(entries))])
+            bad = [dict(good, version=3), dict(good, version='2'), dict(good, version=True),
+                   {k: v for k, v in good.items() if k != 'prepared_sha256'},
+                   dict(good, tasks={}), dict(good, tasks=[]), attempts({}),
+                   attempts({'status': 'failed', 'commands': '3'}), attempts({'status': 'failed', 'commands': True}),
+                   attempts({'status': 'skipped'}), attempts({'status': 'failed', 'finding_ids': [{}]}), []]
             for data in bad:
                 campaign.save(directory / 'campaign.json', data)
                 for call in (lambda: campaign.status(directory),
@@ -131,6 +135,27 @@ class CampaignTests(unittest.TestCase):
             legacy = {k: v for k, v in good.items() if k not in ('version', 'prepared_sha256')}
             campaign.save(directory / 'campaign.json', legacy)
             self.assertEqual(campaign.status(directory)['campaign']['tasks'][0]['task'], 'only')
+
+    def test_proposals_are_checked_and_stay_inside_runs(self):
+        from test_investigation import finding_report, report_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.make(Path(tmp), ['only'])
+            data = json.loads((directory / 'campaign.json').read_text())
+            (directory / 'runs' / '0' / 'a').mkdir(parents=True)
+            report = campaign.import_report(report_bundle(finding_report()), 'runs/0/a/candidate.json')
+            proposal = report['findings'][0]
+            reports = {'outside': ('../proposals.json', {'findings': [proposal]}),
+                       'not an object': ('runs/0/a/proposals.json', [proposal]),
+                       'no location': ('runs/0/a/proposals.json',
+                                       {'findings': [{k: v for k, v in proposal.items() if k != 'location'}]})}
+            for name, (relative, report) in reports.items():
+                (directory / relative).write_text(json.dumps(report))
+                data['tasks'][0]['attempts'] = [{'status': 'failed', 'proposals': relative}]
+                campaign.save(directory / 'campaign.json', data)
+                for call in (lambda: campaign.status(directory),
+                             lambda: campaign.review(directory, 0, 0, 0, 'rejected')):
+                    with self.subTest(name), self.assertRaises(ValueError):
+                        call()
 
     def test_lock_contention_names_the_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,7 +174,8 @@ class CampaignTests(unittest.TestCase):
             (root / 'runs' / 'events.jsonl').write_text('evidence')
             finding = {'title': 'Issue', 'location': 'a.c:1', 'root_cause': 'overflow',
                        'status': 'suspected', 'evidence': ['runs/events.jsonl']}
-            for ledger in ('{}', '[{"id": "x"}]', '[1]'):
+            extra = [{'id': 'x', 'identity': ['a.c:1', 'overflow', 'extra'], 'observations': []}]
+            for ledger in ('{}', '[{"id": "x"}]', '[1]', json.dumps(extra)):
                 (root / 'findings.json').write_text(ledger)
                 with self.subTest(ledger=ledger), self.assertRaises(ValueError):
                     campaign.record_finding(root, finding)
