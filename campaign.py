@@ -148,6 +148,14 @@ def attempt_status(result, code):
     return status
 
 
+def no_progress(attempts):
+    """True when every attempt hit repeated commands, or all left identical results."""
+    if all(a.get('stop_reason') == 'repeated_command' for a in attempts):
+        return True
+    signatures = {(a.get('candidate_sha256'), tuple(a.get('finding_ids', ()))) for a in attempts}
+    return all(a.get('candidate_sha256') for a in attempts) and len(signatures) == 1
+
+
 def mark_stall(item, attempt, stall_limit):
     """Stop retrying a target whose last stall_limit counted attempts made no progress.
 
@@ -159,12 +167,7 @@ def mark_stall(item, attempt, stall_limit):
         return
     # Attempts recorded before commands were counted are treated as having run some.
     counted = [a for a in item['attempts'] if a.get('commands', 1) > 0][-stall_limit:]
-    if len(counted) < stall_limit:
-        return
-    repeated = all(a.get('stop_reason') == 'repeated_command' for a in counted)
-    signatures = {(a.get('candidate_sha256'), tuple(a.get('finding_ids', ()))) for a in counted}
-    unchanged = all(a.get('candidate_sha256') for a in counted) and len(signatures) == 1
-    if repeated or unchanged:
+    if len(counted) == stall_limit and no_progress(counted):
         item['stalled'] = True
         attempt['reason'] = 'No progress across attempts: repeated commands or unchanged candidates'
 

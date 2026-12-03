@@ -149,10 +149,8 @@ class RunSession:
             msg, fallback = agent.first_message(response), True
         else:
             msg, fallback = agent.call_llm_resilient(bounded, model, messages)
-            if fallback:
-                # The server cannot parse native tools; use text actions for the rest of the run.
-                self.text_actions = True
-                self.result['text_actions_fallback'] = True
+            # After a fallback the server cannot parse native tools; use text actions from now on.
+            self.text_actions = self.result['text_actions_fallback'] = fallback
         if msg is not None:
             self.evidence.event({'kind': 'assistant', 'message': msg.model_dump(), 'fallback': fallback})
         elif bounded.last_error:
@@ -204,7 +202,7 @@ def run(record, task, artifact_root, base_url=None, model=None, steps=20, timeou
     result = {'runtime_hash': runtime_hash, 'command_timeout': command_timeout,
               'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': 4096,
               'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
-              'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
+              'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False, 'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
               'verification_hash': record['verification_hash'], 'task': task, 'steps': steps,
               'timeout': timeout, 'text_actions': text_actions, 'baseline_verified': False, 'candidate_verified': False}
     evidence.save('input.json', dict(record, task=task))

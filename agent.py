@@ -502,6 +502,19 @@ def call_llm_text(client: OpenAI, model: str, messages: list[dict]):
     return None, True
 
 
+def resilient_inference():
+    """call_llm_resilient that stays in text mode once a server needed the fallback."""
+    text_only = False
+
+    def infer(client: OpenAI, model: str, messages: list[dict]):
+        nonlocal text_only
+        if text_only:
+            return call_llm_text(client, model, messages)
+        msg, text_only = call_llm_resilient(client, model, messages)
+        return msg, text_only
+    return infer
+
+
 def first_message(response):
     """The first choice's message, rejecting responses without choices."""
     choices = getattr(response, "choices", None)
@@ -609,7 +622,7 @@ def run_agent_loop(client: OpenAI, model: str, task: str, *, execute=None, verif
     """Dispatch explicit actions; completion is a verified, explicit outcome."""
     execute = execute or execute_bash
     verify = verify or check_verification_gate
-    infer = infer or call_llm_resilient
+    infer = infer or resilient_inference()
     limit = MAX_ITERATIONS if steps is None else steps
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": task}]
@@ -620,12 +633,9 @@ def run_agent_loop(client: OpenAI, model: str, task: str, *, execute=None, verif
         messages, dropped = split_history(messages, reserve)
         notes.add_dropped(dropped)
         print(f"\n--- Step {step} (Model: {model}) ---")
-        msg, fallback = infer(client, model, with_notes(messages, notes))
+        msg, _ = infer(client, model, with_notes(messages, notes))
         if msg is None:
             return Outcome.FAILED
-        if fallback and infer is call_llm_resilient:
-            # The server cannot parse native tools; stop retrying them every step.
-            infer = call_llm_text
         content = msg.content or ""
         calls = getattr(msg, "tool_calls", None)
         if calls:
