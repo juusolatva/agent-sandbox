@@ -231,7 +231,9 @@ does not analyze reachability or establish that code is safe.
   (`run_bash`, `finish_task`) first. If a server returns a `peg-native` grammar
   parser error (seen with some local models in LM Studio), it falls back to
   single explicit XML actions (`<bash>...</bash>`, `<done>...</done>`) with
-  bounded retries. Pass `--text-actions` to skip native tools from the start.
+  bounded retries, and keeps using them for the rest of the run
+  (`result.json` records `text_actions_fallback`). A request timeout ends the
+  retries at once. Pass `--text-actions` to skip native tools from the start.
   Ordinary prose, reasoning text, and Markdown code fences are never executed.
   Only the first tool call in a response is executed, so `--steps` bounds the
   number of commands; the model is told that further calls were ignored.
@@ -251,8 +253,10 @@ does not analyze reachability or establish that code is safe.
 Each run writes controller-owned artifacts under `artifacts/runs/<run-id>/`
 (override with `--artifacts`):
 
-- `input.json` and `result.json`: prepared identity, task, configuration,
-  model, endpoint, outcome, and baseline/candidate verification states.
+- `input.json` and `result.json`: prepared identity, task, configuration
+  (including the `max_history_messages`, `max_context_tokens`, and
+  `max_summary_chars` context limits), model, endpoint, outcome, the number of
+  commands executed, and baseline/candidate verification states.
 - `events.jsonl`: validated command results and assistant action messages.
 - `controller.log`: bounded execution and loop diagnostics.
 - `original.json` and `candidate.json`: regular-file source snapshots
@@ -308,10 +312,14 @@ python3 sandbox.py campaign status artifacts/my-campaign
 
 - **Scheduling & budgets:** Targets are ordered by fewest attempts, descending
   `priority`, and input order. Duplicate `(task, scope)` pairs are queued once.
-  `--max-attempts` defaults to `3`; `--stall-limit` defaults to `2` (the
-  minimum) successive unsuccessful attempts with unchanged candidate snapshots
-  (excluding report wording), and `3` identical command/result digests inside a
-  run also mark a target stalled. The next target is chosen again after every
+  `--max-attempts` defaults to `3`. A target is marked stalled when its last
+  `--stall-limit` (default and minimum `2`) unsuccessful attempts made no
+  progress: all of them stopped on repeated commands, or all of them left the
+  same project files and proposed the same `(location, root_cause)` findings
+  (report wording is ignored). Attempts that executed no commands, such as
+  inference outages, are not counted. Within a run, the same command with the
+  same exit code and output `3` times among the last `10` commands stops the
+  run (`stop_reason: repeated_command`). The next target is chosen again after every
   attempt, so with `--continue-on-failure` a target can be retried within one
   `resume` while `--max-runs` allows it. An interrupted run (Ctrl-C or SIGTERM)
   always stops the campaign with exit code `130`.

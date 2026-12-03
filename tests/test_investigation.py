@@ -40,3 +40,15 @@ class InvestigationTests(unittest.TestCase):
         guard.observe('test', 1, 'failed')
         with self.assertRaises(Stalled):
             guard.observe('test', 1, 'failed')
+
+    def test_repeat_guard_forgets_repeats_outside_its_window(self):
+        # Re-running a command whose output left the model's context is not a loop.
+        guard = RepetitionGuard(limit=3, window=4)
+        for step in range(3):
+            guard.observe('pytest -q', 1, 'failed')
+            for other in range(3):
+                guard.observe(f'cat file{step}{other}', 0, 'text')
+        guard.observe('ls', 0, 'a')
+        guard.observe('ls', 0, 'a')
+        with self.assertRaises(Stalled):
+            guard.observe('ls', 0, 'a')

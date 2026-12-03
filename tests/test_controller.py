@@ -272,14 +272,15 @@ class ControllerRunTests(unittest.TestCase):
         def make_worker(*args, **kw):
             workers.append(FakeWorker(*args, broken_after=broken_after, **kw))
             return workers[-1]
-        client = Mock()
+        client = self.client = Mock()
         client.with_options.return_value = client
         client.chat.completions.create.side_effect = responses
+        kwargs.setdefault('text_actions', True)
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(controller, 'Worker', side_effect=make_worker), \
              patch.object(controller, 'verify', return_value=(0, 'ok')):
             code = controller.run(self.record, 'task', directory, model='m', steps=6, timeout=60,
-                                  client=client, text_actions=True, **kwargs)
+                                  client=client, **kwargs)
             run = next(Path(directory).iterdir())
             result = json.loads((run / 'result.json').read_text())
             log = (run / 'controller.log').read_text() if (run / 'controller.log').exists() else ''
@@ -332,6 +333,24 @@ class ControllerRunTests(unittest.TestCase):
             log = (run / 'controller.log').read_text()
         self.assertIn('endpoint refused', result['error'])
         self.assertIn('Inference API error', log)  # stderr diagnostics reach controller.log
+
+    def test_result_records_context_settings_and_command_count(self):
+        _, result, _, _ = self.run_controller(
+            [self.reply('<bash>ls</bash>'), self.reply('<bash>pwd</bash>'), self.reply('<done>x</done>')])
+        self.assertEqual(result['commands'], 2)
+        self.assertEqual(result['max_history_messages'], controller.agent.MAX_HISTORY_MESSAGES)
+        self.assertEqual(result['max_context_tokens'], controller.agent.MAX_CONTEXT_TOKENS)
+        self.assertEqual(result['max_summary_chars'], controller.agent.MAX_SUMMARY_CHARS)
+
+    def test_parser_fallback_is_sticky_and_clears_its_error(self):
+        responses = [ValueError('peg-native parse failure'), self.reply('<bash>ls</bash>'),
+                     self.reply('<done>x</done>')]
+        code, result, _, _ = self.run_controller(responses, text_actions=False)
+        self.assertEqual(code, 0)
+        self.assertTrue(result['text_actions_fallback'])
+        self.assertNotIn('error', result)
+        calls = self.client.chat.completions.create.call_args_list
+        self.assertEqual(['tools' in call.kwargs for call in calls], [True, False, False])
 
     def test_fallback_retries_stop_at_the_run_deadline(self):
         from unittest.mock import Mock

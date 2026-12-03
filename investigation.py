@@ -1,5 +1,6 @@
 """Bounded handling of untrusted investigation reports and repeated actions."""
 import base64
+import collections
 import hashlib
 import json
 
@@ -22,15 +23,21 @@ class Stalled(RuntimeError):
 
 
 class RepetitionGuard:
-    def __init__(self, limit=3):
+    """Stop a run that keeps repeating one command with the same result.
+
+    Only the last `window` commands count. The prompt tells the model to re-run
+    commands whose output has left its context window, so an old repeat is not a loop.
+    """
+
+    def __init__(self, limit=3, window=10):
         self.limit = limit
-        self.counts = {}
+        self.recent = collections.deque(maxlen=window)
 
     def observe(self, command, code, output):
         """Count a command result; output should identify the full, untruncated stream."""
         identity = (command.strip(), code, hashlib.sha256(output.encode()).hexdigest())
-        self.counts[identity] = self.counts.get(identity, 0) + 1
-        if self.counts[identity] >= self.limit:
+        self.recent.append(identity)
+        if self.recent.count(identity) >= self.limit:
             raise Stalled('Repeated identical command and result reached the stall limit')
 
 

@@ -207,6 +207,56 @@ class CampaignTests(unittest.TestCase):
             ledger = json.loads((directory / 'findings.json').read_text())
             self.assertEqual(ledger[0]['observations'][0]['status'], 'rejected')
 
+    def run_attempts(self, attempts, stall_limit=2):
+        """Run one target through attempts of (result fields, report); return the target."""
+        from test_investigation import report_bundle
+        attempts = iter(attempts)
+
+        def runner(record, task, artifacts, *args, **kwargs):
+            result, report = next(attempts)
+            run = Path(artifacts) / 'run'
+            run.mkdir()
+            (run / 'result.json').write_text(json.dumps(dict({'status': 'exhausted'}, **result)))
+            (run / 'candidate.json').write_text(json.dumps(report_bundle(report)))
+            return 2
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.make(Path(tmp), ['only'])
+            campaign.resume(directory, 5, 1, 1, runner=runner, max_attempts=5,
+                            continue_on_failure=True, stall_limit=stall_limit)
+            return json.loads((directory / 'campaign.json').read_text())['tasks'][0]
+
+    def test_attempts_without_commands_do_not_count_toward_stalls(self):
+        from test_investigation import finding_report
+        outage = ({'commands': 0, 'error': 'endpoint refused'}, finding_report())
+        worked = ({'commands': 4}, finding_report())
+        target = self.run_attempts([outage, outage, outage, worked, worked])
+        self.assertEqual(len(target['attempts']), 5)
+        self.assertTrue(target['stalled'])
+        self.assertEqual([a['commands'] for a in target['attempts']], [0, 0, 0, 4, 4])
+
+    def test_new_findings_count_as_progress_without_file_changes(self):
+        from test_investigation import finding_report
+        reports = []
+        for index in range(3):
+            report = finding_report()
+            report['findings'][0]['location'] = f'parse.c:decode{index}'
+            reports.append(({'commands': 3}, report))
+        target = self.run_attempts(reports + [reports[-1]])
+        self.assertEqual(len(target['attempts']), 4)
+        self.assertTrue(target['stalled'])
+
+    def test_one_repeated_command_run_does_not_stall_the_target(self):
+        from test_investigation import finding_report
+        def attempt(index, stop_reason=None):
+            report = finding_report()
+            report['findings'][0]['location'] = f'parse.c:decode{index}'  # never unchanged
+            return dict({'commands': 3}, **({'stop_reason': stop_reason} if stop_reason else {})), report
+        target = self.run_attempts([attempt(0, 'repeated_command'), attempt(1),
+                                    attempt(2, 'repeated_command'), attempt(3, 'repeated_command')])
+        self.assertEqual(len(target['attempts']), 4)
+        self.assertTrue(target['stalled'])
+        self.assertIn('No progress', target['attempts'][-1]['reason'])
+
     def test_status_reports_finding_index_used_by_review(self):
         from test_investigation import finding_report, report_bundle
         report = finding_report()
