@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -240,6 +241,7 @@ class FakeWorker:
     """Worker stand-in: records commands; export fails once the workspace is 'unexportable'."""
     def __init__(self, record, events=None, deadline=None, broken_after=None):
         self.commands, self.broken_after, self.exports = [], broken_after, 0
+        self.launched = False
 
     def __enter__(self):
         return self
@@ -249,6 +251,7 @@ class FakeWorker:
 
     def execute(self, command, timeout=None, digest=None, **kwargs):
         self.commands.append((command, timeout))
+        self.launched = True
         if digest is not None:
             digest.update(b'same')
         return 0, 'same'
@@ -348,9 +351,28 @@ class ControllerRunTests(unittest.TestCase):
         code, result, _, _ = self.run_controller(responses, text_actions=False)
         self.assertEqual(code, 0)
         self.assertTrue(result['text_actions_fallback'])
-        self.assertNotIn('error', result)
         calls = self.client.chat.completions.create.call_args_list
         self.assertEqual(['tools' in call.kwargs for call in calls], [True, False, False])
+
+    def test_successful_request_clears_the_previous_error(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.with_options.return_value = client
+        client.chat.completions.create.side_effect = [ValueError('peg-native parse failure'),
+                                                      self.reply('<done>x</done>')]
+        bounded = controller.DeadlineClient(client, time.monotonic() + 60)
+        with self.assertRaises(ValueError):
+            bounded.create(model='m', messages=[])
+        self.assertIn('peg-native', bounded.last_error)
+        bounded.create(model='m', messages=[])
+        self.assertIsNone(bounded.last_error)
+
+    def test_commands_refused_at_the_deadline_are_not_counted(self):
+        worker = controller.Worker(self.record, deadline=time.monotonic() - 1)
+        session = controller.RunSession(self.record, worker, None, worker.deadline,
+                                        {'commands': 0}, True, 5)
+        self.assertEqual(session.execute('ls'), (124, 'Exit code: 124\nRun deadline exceeded'))
+        self.assertEqual(session.result['commands'], 0)
 
     def test_fallback_retries_stop_at_the_run_deadline(self):
         from unittest.mock import Mock

@@ -123,6 +123,7 @@ class Worker:
         self.events = events or (lambda event: None)
         self.deadline = deadline
         self.created = False
+        self.launched = False  # whether the last execute() started a container
 
     def __enter__(self):
         subprocess.run(['docker', 'volume', 'create', self.volume], check=True,
@@ -143,6 +144,7 @@ class Worker:
             timeout = min(timeout, 30)
         elif self.deadline is not None:
             timeout = min(timeout, self.deadline - time.monotonic())
+        self.launched = timeout > 0
         if timeout <= 0:
             return 124, 'Run deadline exceeded'
         name = 'sandbox-command-' + uuid.uuid4().hex

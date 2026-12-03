@@ -131,8 +131,9 @@ class RunSession:
         # Compare the complete output stream, not the truncated text shown to the model.
         digest = hashlib.sha256()
         code, output = self.worker.execute(command, timeout=self.command_timeout, digest=digest)
-        # Campaigns use this to tell an inference outage from an attempt that did work.
-        self.result['commands'] += 1
+        # Campaigns use this to tell an inference outage from an attempt that did work;
+        # a command refused at the run deadline never started, so it does not count.
+        self.result['commands'] += self.worker.launched
         self.repetition.observe(command, code, digest.hexdigest())
         return code, f"Exit code: {code}\n{output}"
 
