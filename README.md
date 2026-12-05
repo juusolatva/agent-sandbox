@@ -3,7 +3,7 @@
 [![CI](https://github.com/juusolatva/agent-sandbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/agent-sandbox/actions/workflows/ci.yml)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_agent-sandbox&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=juusolatva_agent-sandbox)
 [![CodeScene Average Code Health](https://codescene.io/projects/88700/status-badges/average-code-health)](https://codescene.io/projects/88700)
-[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_agent-sandbox&metric=coverage)](https://sonarcloud.io/summary/new_code?id=juusolatva_agent-sandbox)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_agent-sandbox&metric=coverage)](https://sonarcloud.io/summary/overall?id=juusolatva_agent-sandbox)
 [![Python](https://img.shields.io/badge/python-3.13%20%7C%203.14-blue)](https://www.python.org/downloads/)
 
 Offline, hardened Docker sandbox and host controller for running local-LLM code
