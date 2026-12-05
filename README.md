@@ -515,4 +515,4 @@ SANDBOX_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v
 
 ## License
 
-This project is released under the [MIT License](LICENSE).
+[MIT](LICENSE)
