@@ -1,5 +1,11 @@
 # Agent Sandbox
 
+[![CI](https://github.com/juusolatva/agent-sandbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/agent-sandbox/actions/workflows/ci.yml)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_agent-sandbox&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=juusolatva_agent-sandbox)
+[![CodeScene Average Code Health](https://codescene.io/projects/88700/status-badges/average-code-health)](https://codescene.io/projects/88700)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_agent-sandbox&metric=coverage)](https://sonarcloud.io/summary/new_code?id=juusolatva_agent-sandbox)
+[![Python](https://img.shields.io/badge/python-3.13%20%7C%203.14-blue)](https://www.python.org/downloads/)
+
 Offline, hardened Docker sandbox and host controller for running local-LLM code
 and security investigations across C/C++, Go, Rust, Python, and Node.js.
 
@@ -489,8 +495,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 Run the full suite including Docker isolation boundary tests and coverage
-reporting (matches `.github/workflows/sonarqube.yml`, using `coverage` settings
-in `pyproject.toml`):
+reporting (matches the `analysis` job in `.github/workflows/ci.yml`, using
+`coverage` settings in `pyproject.toml`):
 
 ```bash
 python3 -m pip install --only-binary :all: coverage==7.16.2
