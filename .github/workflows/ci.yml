@@ -1,0 +1,113 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the pinned OSV-Scanner for the offline scanner contract test
+        env:
+          OSV_SCANNER_VERSION: v2.7.0
+          OSV_SCANNER_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          # HTTPS only, also for redirects, with bounded connection and transfer times.
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 20 --max-time 180 --retry 3 -o "$RUNNER_TEMP/bin/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $RUNNER_TEMP/bin/osv-scanner" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/bin/osv-scanner"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: python -m unittest discover -s tests -v
+        env:
+          SANDBOX_REQUIRE_OSV_SCANNER: '1'
+  compose:
+    # Legacy Compose is otherwise untested in CI: validate both files and build its image.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+        env:
+          LLM_HOST: host.docker.internal
+      - run: docker compose -f docker-compose.yml -f docker-compose.prepared.yml config --quiet
+        env:
+          LLM_HOST: host.docker.internal
+          PREPARED_IMAGE: sha256:example
+      - run: docker build --target sandbox -t agent-sandbox/compose-check .
+      - name: The Compose image runs agent.py with its SDK, outside the system Python
+        run: |
+          docker run --rm --network none --entrypoint /opt/sandbox/venv/bin/python \
+            agent-sandbox/compose-check -c "import openai, sys; sys.path.insert(0, '/opt/sandbox'); import agent; assert agent.OpenAI is not None"
+          ! docker run --rm --network none --entrypoint python3 agent-sandbox/compose-check -c "import openai"
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [cpp, go, rust, python313, python314, node]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - run: python sandbox.py build ${{ matrix.profile }}
+      - run: python sandbox.py prepare examples/${{ matrix.profile }}.json --state artifacts/${{ matrix.profile }}.json
+      - run: python sandbox.py check artifacts/${{ matrix.profile }}.json
+      - if: matrix.profile == 'python313'
+        run: SANDBOX_DOCKER_TESTS=1 SANDBOX_TEST_PROFILE=python313 python -m unittest discover -s tests -p test_execution_integration.py -v
+      - if: matrix.profile == 'cpp'
+        run: SANDBOX_DOCKER_TESTS=1 SANDBOX_TEST_PROFILE=cpp python -m unittest discover -s tests -p test_execution_integration.py -k CppSanitizerRegression -v
+  analysis:
+    name: SonarQube Cloud analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Only a presence flag: the token itself is never exposed to build or test steps.
+      # It is absent for pull requests from forks, so analysis is skipped instead of failing.
+      HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # Full history for blame data and new-code detection.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - run: 'python -m pip install --only-binary :all: coverage==7.16.2'
+      # The Docker boundary tests cover execution and controller paths that unit tests cannot.
+      - run: python sandbox.py build python313
+      - run: python sandbox.py prepare examples/python313.json --state artifacts/python313.json
+      - name: Run tests with coverage
+        env:
+          SANDBOX_DOCKER_TESTS: '1'
+          SANDBOX_TEST_PROFILE: python313
+        run: |
+          python -m coverage run -m unittest discover -s tests -v
+          python -m coverage xml
+          python -m coverage report --skip-empty
+      - name: SonarQube scan
+        if: env.HAS_SONAR_TOKEN == 'true'
+        uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

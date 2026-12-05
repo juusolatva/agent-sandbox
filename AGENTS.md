@@ -77,18 +77,18 @@ PREPARED_IMAGE=sha256:example LLM_HOST=host.docker.internal \
 
 ## Continuous Integration
 
-- `harness.yml`, `languages.yml`, `sonarqube.yml`, and OSV-Scanner run on
-  GitHub-hosted `ubuntu-latest` runners. The first three trigger on pushes to
-  `main` and on pull requests (including forks), so branches pushed without a PR
-  get no CI. Do not move them to self-hosted runners while the repository is
+- `ci.yml` (jobs `test`, `compose`, `smoke`, and SonarQube `analysis`) and
+  `osv-scanner.yml` run on GitHub-hosted `ubuntu-latest` runners. `ci.yml`
+  triggers on pushes to `main` and on pull requests (including forks), so
+  branches pushed without a PR get no CI. Do not move them to self-hosted runners while the repository is
   public: pull requests can change workflow files and run arbitrary code on the
   runner.
 - Fork pull requests get no `SONAR_TOKEN`, so the SonarQube job runs the tests
   but skips the scan step.
-- `harness.yml` installs a pinned, checksum-verified `osv-scanner` and sets
-  `SANDBOX_REQUIRE_OSV_SCANNER=1`, so the real offline scanner test fails instead
-  of skipping. Its `compose` job validates both Compose files and builds the
-  Compose `sandbox` image.
+- The `ci.yml` `test` job installs a pinned, checksum-verified `osv-scanner` and
+  sets `SANDBOX_REQUIRE_OSV_SCANNER=1`, so the real offline scanner test fails
+  instead of skipping. The `compose` job validates both Compose files and builds
+  the Compose `sandbox` image.
 - `DockerBoundaryTests` use the `python313` fixture and skip under any other
   `SANDBOX_TEST_PROFILE`; the isolation they test is the same for every profile.
 - SonarQube path-traversal findings on operator-supplied host CLI paths
