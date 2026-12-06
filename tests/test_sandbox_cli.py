@@ -104,14 +104,14 @@ class CliTests(unittest.TestCase):
                                      '--base-url', 'http://127.0.0.1:1234/v1', '--steps', '5',
                                      '--timeout', '60', '--text-actions', '--command-timeout', '45')
         self.assertEqual(code, 2)
-        run.assert_called_once_with(self.record, 'Find bugs', 'out', 'http://127.0.0.1:1234/v1',
-                                    'm', 5, 60.0, text_actions=True, command_timeout=45.0)
+        request = controller.RunRequest('Find bugs', base_url='http://127.0.0.1:1234/v1', model='m', steps=5,
+                                        timeout=60.0, text_actions=True, command_timeout=45.0)
+        run.assert_called_once_with(self.record, request, 'out')
 
     def test_run_defaults(self):
         with patch.object(controller, 'run', return_value=0) as run:
             self.invoke('run', str(self.state), 'task')
-        run.assert_called_once_with(self.record, 'task', 'artifacts/runs', None, None, 20, 1800.0,
-                                    text_actions=False, command_timeout=None)
+        run.assert_called_once_with(self.record, controller.RunRequest('task', timeout=1800.0), 'artifacts/runs')
 
     def test_campaign_resume_passes_every_limit(self):
         with patch.object(campaign, 'resume', return_value='time_budget') as resume:

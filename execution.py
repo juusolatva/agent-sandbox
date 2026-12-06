@@ -1,5 +1,6 @@
 """Trusted Docker execution boundary. No model-provided Docker arguments."""
 import importlib.util
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -37,12 +38,20 @@ def container_isolation_args():
     return args
 
 
-class _Retained:
-    """Bounded copies of a process's stdout and (optionally separate) stderr."""
+class Capture:
+    """How bounded_process keeps a command's output, and what it kept.
 
-    def __init__(self, limit, digest):
+    The digest, an optional hashlib object, is updated with the complete output
+    stream, so callers can compare results that differ only after the retention
+    limit. With separate_errors, stderr stays out of the returned output and is
+    kept (bounded) in errors, and truncated records whether stdout exceeded the
+    limit, so machine-readable output stays intact.
+    """
+
+    def __init__(self, limit=8000, digest=None, separate_errors=False):
         self.limit = limit
         self.update = digest.update if digest is not None else (lambda chunk: None)
+        self.separate_errors = separate_errors
         self.output = bytearray()
         self.errors = bytearray()
         self.truncated = False
@@ -56,64 +65,85 @@ class _Retained:
     def add_errors(self, chunk):
         self.errors.extend(chunk[:8000 - len(self.errors)])
 
+    def error_text(self):
+        return self.errors.decode('utf-8', errors='replace')
 
-def _drain(process, retained, argv, timeout, deadline):
-    """Read every stream until EOF, raising TimeoutExpired at the deadline."""
+    def result_text(self):
+        """The returned output, noting truncation unless the caller checks it separately."""
+        if self.truncated and not self.separate_errors:
+            self.output.extend(b'\n[output truncated]')
+        return self.output.decode('utf-8', errors='replace')
+
+
+def _read_ready(selector, timeout):
+    """Pass each ready chunk to its stream's handler; unregister streams at EOF."""
+    for key, _ in selector.select(timeout):
+        chunk = os.read(key.fileobj.fileno(), 65536)
+        if chunk:
+            key.data(chunk)
+        else:
+            selector.unregister(key.fileobj)
+
+
+def _drain(process, capture, argv, timeout):
+    """Read every stream until EOF, raising TimeoutExpired once timeout seconds pass."""
+    deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as selector:
-        selector.register(process.stdout, selectors.EVENT_READ, retained.add_output)
+        selector.register(process.stdout, selectors.EVENT_READ, capture.add_output)
         if process.stderr is not None:
-            selector.register(process.stderr, selectors.EVENT_READ, retained.add_errors)
+            selector.register(process.stderr, selectors.EVENT_READ, capture.add_errors)
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(argv, timeout)
-            for key, _ in selector.select(min(remaining, .1)):
-                chunk = os.read(key.fileobj.fileno(), 65536)
-                if chunk:
-                    key.data(chunk)
-                else:
-                    selector.unregister(key.fileobj)
+            _read_ready(selector, min(remaining, .1))
         process.wait(timeout=max(.001, deadline - time.monotonic()))
 
 
-def bounded_process(argv, timeout, limit=8000, input_bytes=None, digest=None, details=None):
+def _stop(process):
+    """Kill the process group, reap the process, and close its pipes."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    process.stdout.close()
+    if process.stderr is not None:
+        process.stderr.close()
+
+
+def bounded_process(argv, timeout, input_bytes=None, capture=None):
     """Drain arbitrary output with bounded retention and a wall-clock deadline.
 
-    An optional hashlib digest is updated with the complete output stream, so
-    callers can compare results that differ only after the retention limit.
-    When a details dict is given, stderr is kept out of the returned output and
-    stored (bounded) under details['errors'], and details['truncated'] records
-    whether stdout exceeded the limit, so machine-readable output stays intact.
+    The capture (by default 8000 bytes of merged output) decides what is kept;
+    see Capture.
     """
-    retained = _Retained(limit, digest)
-    separate = details is not None
+    capture = capture if capture is not None else Capture()
     with tempfile.TemporaryFile() as incoming:
         if input_bytes is not None:
             incoming.write(input_bytes)
         incoming.seek(0)
         process = subprocess.Popen(argv, stdin=incoming, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE if separate else subprocess.STDOUT,
+                                   stderr=subprocess.PIPE if capture.separate_errors else subprocess.STDOUT,
                                    start_new_session=True)
         try:
-            _drain(process, retained, argv, timeout, time.monotonic() + timeout)
+            _drain(process, capture, argv, timeout)
             code = process.returncode
         except subprocess.TimeoutExpired:
             code = 124
-            retained.output.extend(b'\n[execution deadline exceeded]')
+            capture.output.extend(b'\n[execution deadline exceeded]')
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            process.stdout.close()
-            if separate:
-                process.stderr.close()
-    if separate:
-        details.update(errors=retained.errors.decode('utf-8', errors='replace'), truncated=retained.truncated)
-    elif retained.truncated:
-        retained.output.extend(b'\n[output truncated]')
-    return code, retained.output.decode('utf-8', errors='replace')
+            _stop(process)
+    return code, capture.result_text()
+
+
+@dataclass(frozen=True)
+class _Launch:
+    """One container launch: its event label and the arguments after the shared flags."""
+    label: str
+    tail: list
+    readonly: bool = False
+    payload: bytes | None = None
 
 
 class Worker:
@@ -151,73 +181,77 @@ class Worker:
             print(f'[!] {message}', file=sys.stderr)
             self.events({'kind': 'cleanup_error', 'error': message})
 
-    def execute(self, command, *, readonly=False, transfer=None, payload=None, limit=8000, timeout=None,
-                digest=None, details=None):
-        config = self.record['config']
-        timeout = config.get('timeout', 600) if timeout is None else timeout
-        if transfer:
-            timeout = min(timeout, 30)
-        elif self.deadline is not None:
+    def execute(self, command, *, readonly=False, timeout=None, capture=None):
+        """Run a project command in a fresh container, bounded by timeout and the run deadline."""
+        timeout = self.record['config'].get('timeout', 600) if timeout is None else timeout
+        if self.deadline is not None:
             timeout = min(timeout, self.deadline - time.monotonic())
-        self.launched = timeout > 0
-        if timeout <= 0:
-            return 124, 'Run deadline exceeded'
-        name = 'sandbox-command-' + uuid.uuid4().hex
+        tail = ['--user', '1000:1000', '--env', 'HOME=/tmp/home',
+                '--env', 'GOCACHE=/tmp/go-cache', '--env', 'GOPATH=/home/agent/go',
+                # HOME moves to /tmp, but npm's prepared offline cache stays in the volume.
+                '--env', 'npm_config_cache=/home/agent/.npm',
+                '--env', 'CARGO_TARGET_DIR=/tmp/cargo-target',
+                '--env', 'PYTHONDONTWRITEBYTECODE=1',
+                '--entrypoint', '/bin/bash', self.record['image'], '-e', '-c',
+                'mkdir -p /tmp/home; ' + command]
+        return self._launch(_Launch(command, tail, readonly), timeout, capture)
+
+    def _transfer(self, mode, capture, payload=None):
+        """Run the trusted transfer helper; it gets at most 30 seconds, independent of the run deadline."""
+        tail = ['--user', '1000:1000', '--mount', f'type=bind,src={TRANSFER},dst=/opt/transfer.py,readonly',
+                '--entrypoint', 'python3']
+        if payload is not None:
+            tail += ['-i']
+        tail += [self.record['image'], '-I', '/opt/transfer.py', mode]
+        timeout = min(self.record['config'].get('timeout', 600), 30)
+        return self._launch(_Launch(mode, tail, mode == 'export', payload), timeout, capture)
+
+    def _docker_args(self, name, launch):
+        config = self.record['config']
         mount = f'type=volume,src={self.volume},dst=/home/agent'
-        if readonly:
+        if launch.readonly:
             mount += ',readonly'
-        args = ['docker', 'run', '--name', name, '--rm', '--init', '--network', 'none',
+        return ['docker', 'run', '--name', name, '--rm', '--init', '--network', 'none',
                 '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
                 '--memory', str(config.get('memory', '4g')), '--cpus', str(config.get('cpus', 2)),
                 '--pids-limit', str(config.get('pids', 256)),
                 '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g', '--mount', mount,
-                *container_isolation_args()]
-        if transfer:
-            args += ['--user', '1000:1000', '--mount', f'type=bind,src={TRANSFER},dst=/opt/transfer.py,readonly',
-                     '--entrypoint', 'python3']
-            if payload is not None:
-                args += ['-i']
-            args += [self.record['image'], '-I', '/opt/transfer.py', transfer]
-        else:
-            args += ['--user', '1000:1000', '--env', 'HOME=/tmp/home',
-                     '--env', 'GOCACHE=/tmp/go-cache', '--env', 'GOPATH=/home/agent/go',
-                     # HOME moves to /tmp, but npm's prepared offline cache stays in the volume.
-                     '--env', 'npm_config_cache=/home/agent/.npm',
-                     '--env', 'CARGO_TARGET_DIR=/tmp/cargo-target',
-                     '--env', 'PYTHONDONTWRITEBYTECODE=1',
-                     '--entrypoint', '/bin/bash', self.record['image'], '-e', '-c',
-                     'mkdir -p /tmp/home; ' + command]
+                *container_isolation_args(), *launch.tail]
+
+    def _launch(self, launch, timeout, capture):
+        self.launched = timeout > 0
+        if timeout <= 0:
+            return 124, 'Run deadline exceeded'
+        capture = capture if capture is not None else Capture()
+        name = 'sandbox-command-' + uuid.uuid4().hex
         started = time.monotonic()
         try:
-            code, output = bounded_process(args, timeout, limit, payload, digest, details)
+            code, output = bounded_process(self._docker_args(name, launch), timeout, launch.payload, capture)
         finally:
             # Includes timeout, Ctrl-C, and detached descendants of project commands.
             subprocess.run(['docker', 'rm', '-f', name], check=False, timeout=30,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        event = {'kind': 'command', 'command': command if not transfer else transfer,
-                 'readonly': readonly, 'code': code, 'output': output,
-                 'seconds': round(time.monotonic() - started, 3)}
-        if details is not None:
-            event['errors'] = details.get('errors', '')
+        event = {'kind': 'command', 'command': launch.label, 'readonly': launch.readonly,
+                 'code': code, 'output': output, 'seconds': round(time.monotonic() - started, 3)}
+        if capture.separate_errors:
+            event['errors'] = capture.error_text()
         self.events(event)
         return code, output
 
     def export(self):
-        details = {}
-        code, output = self.execute('', readonly=True, transfer='export',
-                                    limit=transfer.MAX_SERIALIZED, details=details)
+        capture = Capture(transfer.MAX_SERIALIZED, separate_errors=True)
+        code, output = self._transfer('export', capture)
         if code:
-            raise RuntimeError(f'Source export failed: {(details.get("errors") or output)[-1000:]}')
-        if details.get('truncated'):
+            raise RuntimeError(f'Source export failed: {(capture.error_text() or output)[-1000:]}')
+        if capture.truncated:
             raise RuntimeError(f'Source export exceeds {transfer.MAX_SERIALIZED} serialized bytes')
         return transfer.validate(json.loads(output))
 
     def restore(self, bundle):
-        details = {}
-        code, output = self.execute('', transfer='restore', payload=json.dumps(bundle).encode(),
-                                    details=details)
+        capture = Capture(separate_errors=True)
+        code, output = self._transfer('restore', capture, json.dumps(bundle).encode())
         if code:
-            raise RuntimeError(f'Source restore failed: {(details.get("errors") or output)[-1000:]}')
+            raise RuntimeError(f'Source restore failed: {(capture.error_text() or output)[-1000:]}')
 
 
 def verify(record, bundle=None, events=None, deadline=None):

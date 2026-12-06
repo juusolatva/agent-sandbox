@@ -380,14 +380,16 @@ def resume(directory, max_runs, run_timeout, steps, base_url=None, model=None, t
         campaign = load_campaign(directory)
         record = load_prepared(directory)
         check_prepared(campaign, record)
+        from controller import RunRequest
         if runner is None:
             from controller import run as runner
 
         def launch(item, attempt_dir, remaining):
             prompt = item['task'] + '\nAssigned scope: ' + item.get('scope', item['task']) + REPORT_PROMPT
-            extra = {} if command_timeout is None else {'command_timeout': command_timeout}
-            return runner(record, prompt, str(attempt_dir), base_url, model, steps, min(run_timeout, remaining),
-                          text_actions=text_actions, **extra)
+            request = RunRequest(prompt, base_url=base_url, model=model, steps=steps,
+                                 timeout=min(run_timeout, remaining), text_actions=text_actions,
+                                 command_timeout=command_timeout)
+            return runner(record, request, str(attempt_dir))
 
         mark_stale_attempts(campaign)
         campaign['stop_reason'] = 'running'

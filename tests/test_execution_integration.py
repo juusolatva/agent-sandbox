@@ -141,8 +141,8 @@ class DockerBoundaryTests(unittest.TestCase):
 
     def test_controller_retains_evidence_after_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
-            code = controller.run(self.record, 'Create evidence and finish', directory,
-                                  model='fake', steps=2, timeout=90, client=FakeClient())
+            request = controller.RunRequest('Create evidence and finish', model='fake', steps=2, timeout=90)
+            code = controller.run(self.record, request, directory, client=FakeClient())
             self.assertEqual(code, 0)
             run = next(Path(directory).iterdir())
             result = json.loads((run / 'result.json').read_text())
@@ -164,9 +164,10 @@ class DockerBoundaryTests(unittest.TestCase):
             client.responses = iter([
                 Message(content='<bash>' + command + '</bash>', tool_calls=None),
                 Message(content='<done>Evidence retained</done>', tool_calls=None)])
-            def runner(record, task, artifacts, base_url, model, steps, timeout, **kwargs):
-                return controller.run(record, task, artifacts, model='fake', steps=steps,
-                                      timeout=timeout, client=client, text_actions=True)
+            def runner(record, request, artifacts):
+                request = controller.RunRequest(request.task, model='fake', steps=request.steps,
+                                                timeout=request.timeout, text_actions=True)
+                return controller.run(record, request, artifacts, client=client)
             self.assertEqual(campaign.resume(directory, 1, 90, 3, runner=runner), 'all_completed')
             state = campaign.status(directory)
             attempt = state['campaign']['tasks'][0]['attempts'][0]
@@ -191,8 +192,9 @@ class DockerBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             client = FakeClient()
             client.responses = iter([Message(content='<bash>printf repeat</bash>', tool_calls=None)] * 4)
-            code = controller.run(self.record, 'Repeated command fixture', directory,
-                                  model='fake', steps=5, timeout=90, client=client, text_actions=True)
+            request = controller.RunRequest('Repeated command fixture', model='fake', steps=5, timeout=90,
+                                            text_actions=True)
+            code = controller.run(self.record, request, directory, client=client)
             self.assertNotEqual(code, 0)
             run = next(Path(directory).iterdir())
             result = json.loads((run / 'result.json').read_text())
