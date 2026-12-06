@@ -75,6 +75,13 @@ PREPARED_IMAGE=sha256:example LLM_HOST=host.docker.internal \
   docker compose -f docker-compose.yml -f docker-compose.prepared.yml config --quiet
 ```
 
+## CodeScene
+
+After changing code, run `code_health_review` on the changed files. If Code
+Health drops, fix the issues, run the review again, and use `code_health_score`
+to confirm the result. Before finishing, run `pre_commit_code_health_safeguard`
+and only stop when it passes.
+
 ## Continuous Integration
 
 - `ci.yml` (jobs `test`, `compose`, `smoke`, and SonarQube `analysis`) and

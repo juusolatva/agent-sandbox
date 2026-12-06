@@ -460,11 +460,12 @@ def run_verify_command(args):
 
 
 def run_controller_command(args):
-    from controller import run
+    from controller import RunRequest, run
     record = load_state(args.state)
-    outcome = run(record, args.task, args.artifacts, args.base_url,
-                  args.model, args.steps, args.timeout, text_actions=args.text_actions,
-                  command_timeout=args.command_timeout)
+    request = RunRequest(args.task, base_url=args.base_url, model=args.model, steps=args.steps,
+                         timeout=args.timeout, text_actions=args.text_actions,
+                         command_timeout=args.command_timeout)
+    outcome = run(record, request, args.artifacts)
     raise SystemExit(outcome)
 
 

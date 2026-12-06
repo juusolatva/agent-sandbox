@@ -157,27 +157,31 @@ class TransferTests(unittest.TestCase):
     def test_export_keeps_stderr_out_of_bundle_and_rejects_truncation(self):
         worker = execution.Worker({'image': 'sha256:fixture', 'config': {}})
 
-        def fake(args, timeout, limit, payload, digest, details):
-            details.update(errors='WARNING: swap limit not supported', truncated=False)
+        def fake(args, timeout, payload, capture):
+            # Docker writes this warning to stderr; merged into stdout it would corrupt the bundle.
+            warning = b'WARNING: swap limit not supported\n'
+            if not capture.separate_errors:
+                return 0, warning.decode() + json.dumps(bundle())
+            capture.errors.extend(warning)
             return 0, json.dumps(bundle())
         with patch.object(execution, 'bounded_process', side_effect=fake), \
              patch.object(execution.subprocess, 'run'):
             self.assertEqual(worker.export(), bundle())
 
-        def truncated(args, timeout, limit, payload, digest, details):
-            details.update(errors='', truncated=True)
+        def truncated(args, timeout, payload, capture):
+            capture.truncated = True
             return 0, '{"partial'
         with patch.object(execution, 'bounded_process', side_effect=truncated), \
              patch.object(execution.subprocess, 'run'), self.assertRaises(RuntimeError):
             worker.export()
 
     def test_bounded_process_can_separate_stderr(self):
-        details = {}
+        capture = execution.Capture(separate_errors=True)
         code, output = execution.bounded_process(
             ['python3', '-c', 'import sys; print("{}"); print("warning", file=sys.stderr)'], 5,
-            details=details)
+            capture=capture)
         self.assertEqual((code, output), (0, '{}\n'))
-        self.assertEqual(details, {'errors': 'warning\n', 'truncated': False})
+        self.assertEqual((capture.error_text(), capture.truncated), ('warning\n', False))
 
     def test_worker_arguments_are_fixed_and_cleanup_always_runs(self):
         record = {'image': 'sha256:fixture', 'config': {}}
@@ -229,11 +233,11 @@ class TransferTests(unittest.TestCase):
 
     def test_run_refuses_unprotected_stage2_state(self):
         with self.assertRaises(ValueError):
-            controller.run({'image': 'sha256:fixture', 'config': {}}, 'task', '/tmp/unused')
+            controller.run({'image': 'sha256:fixture', 'config': {}}, controller.RunRequest('task'), '/tmp/unused')
 
     def test_bounded_output_and_timeout(self):
         code, output = execution.bounded_process(
-            ['python3', '-c', 'import os; os.write(1, b"x" * 1000000)'], 5, 100)
+            ['python3', '-c', 'import os; os.write(1, b"x" * 1000000)'], 5, capture=execution.Capture(100))
         self.assertEqual(code, 0)
         self.assertLess(len(output), 200)
         code, _ = execution.bounded_process(['sleep', '2'], .05)
@@ -245,7 +249,8 @@ class TransferTests(unittest.TestCase):
         for tail in ('first failure', 'second failure'):
             digest = hashlib.sha256()
             _, output = execution.bounded_process(
-                ['python3', '-c', f'print("x" * 20000); print({tail!r})'], 5, 100, digest=digest)
+                ['python3', '-c', f'print("x" * 20000); print({tail!r})'], 5,
+                capture=execution.Capture(100, digest))
             digests.append((output, digest.hexdigest()))
         self.assertEqual(digests[0][0], digests[1][0])
         self.assertNotEqual(digests[0][1], digests[1][1])
@@ -285,11 +290,11 @@ class FakeWorker:
     def __exit__(self, *exc):
         return False
 
-    def execute(self, command, timeout=None, digest=None, **kwargs):
+    def execute(self, command, timeout=None, capture=None, **kwargs):
         self.commands.append((command, timeout))
         self.launched = True
-        if digest is not None:
-            digest.update(b'same')
+        if capture is not None:
+            capture.add_output(b'same')
         return 0, 'same'
 
     def export(self):
@@ -318,8 +323,8 @@ class ControllerRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(controller, 'Worker', side_effect=make_worker), \
              patch.object(controller, 'verify', return_value=(0, 'ok')):
-            code = controller.run(self.record, 'task', directory, model='m', steps=6, timeout=60,
-                                  client=client, **kwargs)
+            request = controller.RunRequest('task', model='m', steps=6, timeout=60, **kwargs)
+            code = controller.run(self.record, request, directory, client=client)
             run = next(Path(directory).iterdir())
             result = json.loads((run / 'result.json').read_text())
             log = (run / 'controller.log').read_text() if (run / 'controller.log').exists() else ''
@@ -352,7 +357,7 @@ class ControllerRunTests(unittest.TestCase):
         self.assertEqual(workers[0].commands, [('ls', 5)])
         for value in (0, -1, float('nan'), True):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                controller.run(self.record, 'task', '/tmp/unused', command_timeout=value)
+                controller.run(self.record, controller.RunRequest('task', command_timeout=value), '/tmp/unused')
 
     def test_inference_failures_are_recorded(self):
         import types
@@ -366,7 +371,8 @@ class ControllerRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(controller, 'Worker', side_effect=lambda *a, **k: FakeWorker(*a, **k)), \
              patch.object(controller, 'verify', return_value=(0, 'ok')):
-            controller.run(self.record, 'task', directory, model='m', steps=2, timeout=60, client=client)
+            request = controller.RunRequest('task', model='m', steps=2, timeout=60)
+            controller.run(self.record, request, directory, client=client)
             run = next(Path(directory).iterdir())
             result = json.loads((run / 'result.json').read_text())
             log = (run / 'controller.log').read_text()
@@ -405,8 +411,8 @@ class ControllerRunTests(unittest.TestCase):
 
     def test_commands_refused_at_the_deadline_are_not_counted(self):
         worker = controller.Worker(self.record, deadline=time.monotonic() - 1)
-        session = controller.RunSession(self.record, worker, None, worker.deadline,
-                                        {'commands': 0}, True, 5)
+        context = controller.RunContext(self.record, None, worker.deadline, {'commands': 0}, 5)
+        session = controller.RunSession(context, worker, True)
         self.assertEqual(session.execute('ls'), (124, 'Exit code: 124\nRun deadline exceeded'))
         self.assertEqual(session.result['commands'], 0)
 

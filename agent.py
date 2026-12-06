@@ -17,6 +17,8 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 try:
@@ -189,6 +191,33 @@ def reap_strays(proc: str = PROC, kill=os.kill, self_pid: int | None = None) -> 
     return total
 
 
+def ready_chunks(selector, deadline: float, command: str):
+    """Chunks from streams ready before the deadline; streams at EOF are unregistered.
+
+    Raises TimeoutExpired at once (not lazily) when the deadline has passed.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(command, COMMAND_TIMEOUT)
+    return read_ready(selector, min(remaining, 0.1))
+
+
+def read_ready(selector, timeout: float):
+    for key, _ in selector.select(timeout):
+        chunk = os.read(key.fileobj.fileno(), 65536)
+        if chunk:
+            yield chunk
+        else:
+            selector.unregister(key.fileobj)
+
+
+def retain(retained: bytearray, chunk: bytes) -> bool:
+    """Keep what fits within MAX_OUTPUT_CHARS; return whether part of the chunk was cut."""
+    available = MAX_OUTPUT_CHARS - len(retained)
+    retained.extend(chunk[:available])
+    return len(chunk) > available
+
+
 def drain_output(process, command: str) -> tuple[bytearray, bool]:
     """Read merged output until EOF within COMMAND_TIMEOUT; return (retained, truncated)."""
     retained, truncated = bytearray(), False
@@ -196,17 +225,8 @@ def drain_output(process, command: str) -> tuple[bytearray, bool]:
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(command, COMMAND_TIMEOUT)
-            for key, _ in selector.select(min(remaining, 0.1)):
-                chunk = os.read(key.fileobj.fileno(), 65536)
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                    continue
-                available = MAX_OUTPUT_CHARS - len(retained)
-                retained.extend(chunk[:available])
-                truncated |= len(chunk) > available
+            for chunk in ready_chunks(selector, deadline, command):
+                truncated |= retain(retained, chunk)
         process.wait(timeout=max(0.001, deadline - time.monotonic()))
     return retained, truncated
 
@@ -287,22 +307,30 @@ def split_history(messages: list[dict], reserve_tokens: int = 0) -> tuple[list[d
     `reserve_tokens` is budget set aside for text added to the prompt later.
     """
     head, rest = messages[:2], messages[2:]
-    start = 0
-    if MAX_HISTORY_MESSAGES > 0:
-        start = max(0, len(rest) - MAX_HISTORY_MESSAGES)
+    start = max(0, len(rest) - MAX_HISTORY_MESSAGES) if MAX_HISTORY_MESSAGES > 0 else 0
     if MAX_CONTEXT_TOKENS > 0 and rest:
-        remaining = MAX_CONTEXT_TOKENS - reserve_tokens - sum(estimate_tokens(m) for m in head)
-        budget_start = len(rest)
-        for index in range(len(rest) - 1, start - 1, -1):
-            remaining -= estimate_tokens(rest[index])
-            if remaining < 0 and budget_start < len(rest):
-                break
-            budget_start = index
-        start = budget_start
-    # Include the assistant tool call that a leading 'tool' result belongs to.
+        budget = MAX_CONTEXT_TOKENS - reserve_tokens - sum(estimate_tokens(m) for m in head)
+        start = token_window_start(rest, start, budget)
+    start = tool_exchange_start(rest, start)
+    return head + rest[start:], rest[:start]
+
+
+def token_window_start(rest: list[dict], start: int, budget: int) -> int:
+    """First index at or after start whose newer messages fit budget; the newest is always kept."""
+    window_start = len(rest)
+    for index in range(len(rest) - 1, start - 1, -1):
+        budget -= estimate_tokens(rest[index])
+        if budget < 0 and window_start < len(rest):
+            break
+        window_start = index
+    return window_start
+
+
+def tool_exchange_start(rest: list[dict], start: int) -> int:
+    """Move start back so the window includes the assistant call that a leading 'tool' result answers."""
     while 0 < start < len(rest) and rest[start].get("role") == "tool":
         start -= 1
-    return head + rest[start:], rest[:start]
+    return start
 
 
 def excerpt(text: str, limit: int = SUMMARY_LINE_CHARS) -> str:
@@ -395,21 +423,31 @@ class HistoryNotes:
             del self.lines[:excess]
             self.omitted += excess
 
+    def is_empty(self) -> bool:
+        return not (self.lines or self.omitted)
+
     def render(self) -> str:
         """The record, including header and omission note, within MAX_SUMMARY_CHARS."""
+        # A disabled record (MAX_SUMMARY_CHARS <= 0) also leaves no room.
         room = MAX_SUMMARY_CHARS - len(RECORD_HEADER) - OMISSION_RESERVE
-        if MAX_SUMMARY_CHARS <= 0 or room <= 0 or not (self.lines or self.omitted):
+        if room <= 0 or self.is_empty():
             return ""
-        kept, size = [], 0
-        for line in reversed(self.lines):
-            if size + len(line) + 1 > room:
-                break
-            kept.append(line)
-            size += len(line) + 1
-        kept.reverse()
+        kept = newest_lines(self.lines, room)
         omitted = self.omitted + len(self.lines) - len(kept)
         header = RECORD_HEADER + (f"\n[{omitted} older actions omitted]" if omitted else "")
         return header + "\n" + "\n".join(kept)
+
+
+def newest_lines(lines: list[str], room: int) -> list[str]:
+    """The newest lines, in order, that fit room characters including their newlines."""
+    kept, size = [], 0
+    for line in reversed(lines):
+        if size + len(line) + 1 > room:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    kept.reverse()
+    return kept
 
 
 def with_notes(messages: list[dict], notes: HistoryNotes) -> list[dict]:
@@ -430,29 +468,36 @@ def assistant_text(message: dict) -> str:
     return "\n".join(parts) or "OK"
 
 
+def fallback_turn(message: dict) -> tuple[str, str] | None:
+    """(role, text) for one message in tool-free form; None for roles that are left out."""
+    role = message.get("role")
+    if role in {"system", "user"}:
+        return role, message.get("content") or ""
+    if role == "assistant":
+        return "assistant", assistant_text(message)
+    if role == "tool":
+        return "user", f"Tool output:\n{message.get('content', '')}"
+    return None
+
+
+def append_merged(flat: list[dict], role: str, text: str) -> None:
+    """Append a turn, merging it into the previous turn when both have the same role."""
+    if flat and flat[-1]["role"] == role:
+        flat[-1]["content"] = f"{flat[-1]['content']}\n\n{text}".strip()
+    else:
+        flat.append({"role": role, "content": text})
+
+
+FALLBACK_INSTRUCTION = ("If you need to run another command, wrap it in <bash>...</bash>. "
+                        "If the task is complete, wrap your final summary in <done>...</done>.")
+
+
 def flatten_messages_for_fallback(messages: list[dict]) -> list[dict]:
     """Convert tool-call history into strictly alternating user/assistant messages for tool-free fallback."""
     flat: list[dict] = []
-
-    def append_merged(role: str, text: str) -> None:
-        if flat and flat[-1]["role"] == role:
-            flat[-1]["content"] = f"{flat[-1]['content']}\n\n{text}".strip()
-        else:
-            flat.append({"role": role, "content": text})
-
-    for m in messages:
-        role = m.get("role")
-        if role in {"system", "user"}:
-            append_merged(role, m.get("content") or "")
-        elif role == "assistant":
-            append_merged("assistant", assistant_text(m))
-        elif role == "tool":
-            append_merged("user", f"Tool output:\n{m.get('content', '')}")
-
-    append_merged(
-        "user",
-        "If you need to run another command, wrap it in <bash>...</bash>. If the task is complete, wrap your final summary in <done>...</done>.",
-    )
+    for turn in filter(None, map(fallback_turn, messages)):
+        append_merged(flat, *turn)
+    append_merged(flat, "user", FALLBACK_INSTRUCTION)
     return flat
 
 
@@ -518,15 +563,24 @@ def first_message(response):
     return choices[0].message
 
 
+ACTION_FIELDS = {"run_bash": "command", "finish_task": "summary"}
+
+
 def validate_action(name: str, arguments: str) -> dict:
     """Validate untrusted tool arguments before dispatch."""
-    fields = {"run_bash": "command", "finish_task": "summary"}
-    if name not in fields:
+    if name not in ACTION_FIELDS:
         raise ValueError(f"Unknown tool: {bounded(str(name), 100)!r}")
+    return require_only_field(parse_arguments(arguments), ACTION_FIELDS[name])
+
+
+def parse_arguments(arguments: str):
     if not isinstance(arguments, str) or len(arguments) > MAX_ACTION_CHARS:
         raise ValueError("Arguments must be a bounded JSON string")
-    args = json.loads(arguments)
-    field = fields[name]
+    return json.loads(arguments)
+
+
+def require_only_field(args, field: str) -> dict:
+    """Accept only an object holding exactly one nonempty string field."""
     if not isinstance(args, dict) or set(args) != {field}:
         raise ValueError(f"Expected an object containing only {field}")
     if not isinstance(args[field], str) or not args[field].strip():
@@ -534,12 +588,33 @@ def validate_action(name: str, arguments: str) -> dict:
     return args
 
 
-def dispatch(name: str, args: dict, execute, verify) -> tuple[bool, str]:
+@dataclass(frozen=True)
+class LoopOptions:
+    """Callbacks and step limit for one agent loop; None selects the in-container default.
+
+    execute(command) -> (code, output) runs a command, verify() -> (passed, output) checks a
+    completion, infer(client, model, messages) -> (message, fallback) queries the model,
+    and steps <= 0 means no step limit.
+    """
+    execute: Callable | None = None
+    verify: Callable | None = None
+    infer: Callable | None = None
+    steps: int | None = None
+
+    def resolved(self) -> "LoopOptions":
+        # Looked up at call time, so each loop gets fresh inference state.
+        return replace(self, execute=self.execute or execute_bash,
+                       verify=self.verify or check_verification_gate,
+                       infer=self.infer or resilient_inference(),
+                       steps=MAX_ITERATIONS if self.steps is None else self.steps)
+
+
+def dispatch(name: str, args: dict, options: LoopOptions) -> tuple[bool, str]:
     """Run one validated action; return (accepted completion, model-visible output)."""
     if name == "run_bash":
-        _, output = execute(args["command"])
+        _, output = options.execute(args["command"])
         return False, output
-    passed, output = verify()
+    passed, output = options.verify()
     if passed:
         print(f"\n[Task Complete]: {args['summary']}")
     return passed, output
@@ -551,7 +626,7 @@ def bounded(text, limit: int = MAX_ACTION_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "\n[truncated]"
 
 
-def handle_tool_calls(content: str, calls, messages: list[dict], execute, verify) -> bool:
+def handle_tool_calls(content: str, calls, messages: list[dict], options: LoopOptions) -> bool:
     """Dispatch the first native tool call of a turn; return True on accepted completion.
 
     One action per turn keeps --steps/MAX_ITERATIONS an actual command budget,
@@ -569,7 +644,7 @@ def handle_tool_calls(content: str, calls, messages: list[dict], execute, verify
         args = validate_action(name, arguments)
         if name == "finish_task" and len(calls) != 1:
             raise ValueError("finish_task must be the only action in a turn")
-        completed, output = dispatch(name, args, execute, verify)
+        completed, output = dispatch(name, args, options)
         if completed:
             return True
     except (ValueError, TypeError) as exc:
@@ -595,7 +670,7 @@ def parse_text_action(content: str) -> tuple[str, dict] | None:
     return None
 
 
-def handle_text_action(content: str, messages: list[dict], execute, verify) -> bool:
+def handle_text_action(content: str, messages: list[dict], options: LoopOptions) -> bool:
     """Dispatch a text action, appending feedback; return True on accepted completion."""
     # Only a complete, single tag is an action. Prose, fences and reasoning
     # are never interpreted as commands or implicit success.
@@ -604,7 +679,7 @@ def handle_text_action(content: str, messages: list[dict], execute, verify) -> b
     try:
         action = parse_text_action(content)
         if action is not None:
-            completed, output = dispatch(*action, execute, verify)
+            completed, output = dispatch(*action, options)
             if completed:
                 return True
     except ValueError as exc:
@@ -613,33 +688,33 @@ def handle_text_action(content: str, messages: list[dict], execute, verify) -> b
     return False
 
 
-def run_agent_loop(client: OpenAI, model: str, task: str, *, execute=None, verify=None, infer=None, steps=None) -> Outcome:
+def take_turn(msg, messages: list[dict], options: LoopOptions) -> bool:
+    """Handle one model reply as a native tool call or a text action; True on accepted completion."""
+    content = msg.content or ""
+    calls = getattr(msg, "tool_calls", None)
+    if calls:
+        return handle_tool_calls(content, calls, messages, options)
+    return handle_text_action(content, messages, options)
+
+
+def run_agent_loop(client: OpenAI, model: str, task: str, options: LoopOptions | None = None) -> Outcome:
     """Dispatch explicit actions; completion is a verified, explicit outcome."""
-    execute = execute or execute_bash
-    verify = verify or check_verification_gate
-    infer = infer or resilient_inference()
-    limit = MAX_ITERATIONS if steps is None else steps
+    options = (options or LoopOptions()).resolved()
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": task}]
-    step_numbers = itertools.count(1) if limit <= 0 else range(1, limit + 1)
+    step_numbers = itertools.count(1) if options.steps <= 0 else range(1, options.steps + 1)
     notes = HistoryNotes()
     reserve = (MAX_SUMMARY_CHARS + 2) // CHARS_PER_TOKEN if MAX_SUMMARY_CHARS > 0 else 0
     for step in step_numbers:
         messages, dropped = split_history(messages, reserve)
         notes.add_dropped(dropped)
         print(f"\n--- Step {step} (Model: {model}) ---")
-        msg, _ = infer(client, model, with_notes(messages, notes))
+        msg, _ = options.infer(client, model, with_notes(messages, notes))
         if msg is None:
             return Outcome.FAILED
-        content = msg.content or ""
-        calls = getattr(msg, "tool_calls", None)
-        if calls:
-            completed = handle_tool_calls(content, calls, messages, execute, verify)
-        else:
-            completed = handle_text_action(content, messages, execute, verify)
-        if completed:
+        if take_turn(msg, messages, options):
             return Outcome.COMPLETED
-    print(f"[!] Reached maximum iterations ({limit}).")
+    print(f"[!] Reached maximum iterations ({options.steps}).")
     return Outcome.EXHAUSTED
 
 

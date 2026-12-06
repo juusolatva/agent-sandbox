@@ -75,8 +75,9 @@ class AgentTests(unittest.TestCase):
         huge = json.dumps({'command': 'x' * (agent.MAX_ACTION_CHARS * 4)})
         call = types.SimpleNamespace(id='c', function=types.SimpleNamespace(name='run_bash', arguments=huge))
         with contextlib.redirect_stdout(io.StringIO()):
-            agent.handle_tool_calls('y' * agent.MAX_ACTION_CHARS * 4, [call], messages, Mock(), Mock())
-            agent.handle_text_action('z' * agent.MAX_ACTION_CHARS * 4, messages, Mock(), Mock())
+            options = agent.LoopOptions(execute=Mock(), verify=Mock())
+            agent.handle_tool_calls('y' * agent.MAX_ACTION_CHARS * 4, [call], messages, options)
+            agent.handle_text_action('z' * agent.MAX_ACTION_CHARS * 4, messages, options)
         self.assertLess(len(json.dumps(messages)), agent.MAX_ACTION_CHARS * 3)
         self.assertIn('Invalid action', messages[1]['content'])
 
@@ -85,7 +86,7 @@ class AgentTests(unittest.TestCase):
         name = 'n' * (agent.MAX_ACTION_CHARS * 4)
         call = types.SimpleNamespace(id='c', function=types.SimpleNamespace(name=name, arguments='{}'))
         with contextlib.redirect_stdout(io.StringIO()):
-            agent.handle_tool_calls('', [call], messages, Mock(), Mock())
+            agent.handle_tool_calls('', [call], messages, agent.LoopOptions(execute=Mock(), verify=Mock()))
         self.assertIn('Unknown tool', messages[-1]['content'])
         self.assertLess(len(json.dumps(messages)), 2000)
 
@@ -173,7 +174,7 @@ class AgentTests(unittest.TestCase):
         with patch.object(agent, 'execute_bash', return_value=(0, 'ok')), \
              patch.object(agent, 'check_verification_gate', return_value=(True, '')), \
              contextlib.redirect_stdout(io.StringIO()):
-            outcome = agent.run_agent_loop(client, 'fake', 'Investigate', steps=3)
+            outcome = agent.run_agent_loop(client, 'fake', 'Investigate', agent.LoopOptions(steps=3))
         self.assertEqual(outcome, agent.Outcome.COMPLETED)
         calls = client.chat.completions.create.call_args_list
         self.assertEqual(['tools' in call.kwargs for call in calls], [True, False, False])
@@ -317,9 +318,9 @@ class AgentTests(unittest.TestCase):
 
         with patch.object(agent, 'MAX_HISTORY_MESSAGES', 4), patch.object(agent, 'MAX_CONTEXT_TOKENS', 0), \
              contextlib.redirect_stdout(io.StringIO()):
-            outcome = agent.run_agent_loop(None, 'fake', 'Investigate', infer=infer, steps=6,
-                                           execute=lambda command: (0, f'Exit code: 0\n{command} result'),
-                                           verify=lambda: (False, ''))
+            options = agent.LoopOptions(execute=lambda command: (0, f'Exit code: 0\n{command} result'),
+                                        verify=lambda: (False, ''), infer=infer, steps=6)
+            outcome = agent.run_agent_loop(None, 'fake', 'Investigate', options)
         self.assertEqual(outcome, agent.Outcome.EXHAUSTED)
         self.assertNotIn('Condensed record', seen[1][1]['content'])
         last = seen[-1]

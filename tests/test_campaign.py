@@ -13,10 +13,10 @@ def finished_runner(statuses, calls=None):
     """Runner writing one result.json per attempt with the next status."""
     statuses = iter(statuses)
 
-    def runner(record, task, artifacts, *args, **kwargs):
+    def runner(record, request, artifacts):
         status = next(statuses)
         if calls is not None:
-            calls.append(kwargs)
+            calls.append(request)
         (Path(artifacts) / 'run').mkdir()
         (Path(artifacts) / 'run' / 'result.json').write_text(json.dumps({'status': status}))
         return {'completed': 0, 'interrupted': 130}.get(status, 1)
@@ -32,7 +32,7 @@ class CampaignTests(unittest.TestCase):
             directory = root / 'campaign'
             campaign.create(directory, root / 'state', root / 'tasks')
             statuses = iter(['failed', 'completed', 'completed'])
-            def runner(record, task, artifacts, *args, **kwargs):
+            def runner(record, request, artifacts):
                 result = Path(artifacts) / 'run'
                 result.mkdir()
                 status = next(statuses)
@@ -79,7 +79,7 @@ class CampaignTests(unittest.TestCase):
             with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
                 directory = self.make(Path(tmp), ['one'])
 
-                def runner(record, task, artifacts, *args, **kwargs):
+                def runner(record, request, artifacts):
                     (Path(artifacts) / 'run').mkdir()
                     (Path(artifacts) / 'run' / 'result.json').write_text('{"status":"exhausted"}')
                     (Path(artifacts) / 'run' / 'candidate.json').write_text(content)
@@ -112,7 +112,7 @@ class CampaignTests(unittest.TestCase):
             directory = self.make(Path(tmp), ['one'])
             calls = []
             campaign.resume(directory, 1, 1, 1, runner=finished_runner(['completed'], calls), command_timeout=90)
-            self.assertEqual(calls[0]['command_timeout'], 90)
+            self.assertEqual(calls[0].command_timeout, 90)
 
     def test_unknown_or_malformed_campaign_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,8 +253,8 @@ class CampaignTests(unittest.TestCase):
             directory = root / 'campaign'
             campaign.create(directory, root / 'state', root / 'tasks')
             prompts = []
-            def runner(record, task, artifacts, *args, **kwargs):
-                prompts.append(task)
+            def runner(record, request, artifacts):
+                prompts.append(request.task)
                 run = Path(artifacts) / 'run'
                 run.mkdir()
                 (run / 'result.json').write_text('{"status":"exhausted"}')
@@ -278,7 +278,7 @@ class CampaignTests(unittest.TestCase):
         from test_investigation import report_bundle
         attempts = iter(attempts)
 
-        def runner(record, task, artifacts, *args, **kwargs):
+        def runner(record, request, artifacts):
             result, report = next(attempts)
             run = Path(artifacts) / 'run'
             run.mkdir()
@@ -342,7 +342,7 @@ class CampaignTests(unittest.TestCase):
             directory = root / 'campaign'
             campaign.create(directory, root / 'state', root / 'tasks')
 
-            def runner(record, task, artifacts, *args, **kwargs):
+            def runner(record, request, artifacts):
                 run = Path(artifacts) / 'run'
                 run.mkdir()
                 (run / 'result.json').write_text('{"status":"exhausted"}')
@@ -378,8 +378,8 @@ class CampaignTests(unittest.TestCase):
             directory = root / 'campaign'
             campaign.create(directory, root / 'state', root / 'tasks')
             calls = []
-            def runner(record, task, artifacts, url, model, steps, timeout, **kwargs):
-                calls.append(timeout)
+            def runner(record, request, artifacts):
+                calls.append(request.timeout)
                 raise KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
                 campaign.resume(directory, 1, 10, 2, runner=runner, budget=3)

@@ -82,18 +82,31 @@ def drain(process, collector, deadline):
         selector.register(process.stdout, selectors.EVENT_READ, collector.stdout)
         selector.register(process.stderr, selectors.EVENT_READ, collector.stderr)
         while selector.get_map():
-            if time.monotonic() >= deadline:
+            if not read_round(selector, process, deadline):
                 return False
-            if exited(process):
-                kill_group(process)  # leftover children must not keep the pipes open
-            for key, _ in selector.select(min(deadline - time.monotonic(), 1)):
-                chunk = os.read(key.fd, 65536)
-                if chunk:
-                    key.data(chunk)
-                else:
-                    selector.unregister(key.fileobj)
     collector.finish()
-    while not exited(process):  # pipes closed, but the harness may still be running
+    return wait_for_exit(process, deadline)
+
+
+def read_round(selector, process, deadline):
+    """Pass ready output to the collector once; False if the deadline has already passed."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    if exited(process):
+        kill_group(process)  # leftover children must not keep the pipes open
+    for key, _ in selector.select(min(remaining, 1)):
+        chunk = os.read(key.fd, 65536)
+        if chunk:
+            key.data(chunk)
+        else:
+            selector.unregister(key.fileobj)
+    return True
+
+
+def wait_for_exit(process, deadline):
+    """Wait, without reaping, for a harness whose pipes closed but which may still be running."""
+    while not exited(process):
         if time.monotonic() >= deadline:
             return False
         time.sleep(.01)

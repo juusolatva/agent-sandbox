@@ -1,6 +1,7 @@
 """Host controller: inference, policy, evidence, and isolated project execution."""
 import base64
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ import uuid
 
 import agent
 from investigation import RepetitionGuard, Stalled
-from execution import Worker, transfer, verify
+from execution import Capture, Worker, transfer, verify
 
 MAX_RESPONSE_TOKENS = 4096
 # Host code whose bytes decide how a run behaves; recorded as result.json's runtime_hash.
@@ -119,23 +120,47 @@ def save_candidate(worker, before, evidence):
                   if before.get(k) != candidate.get(k))})
 
 
+@dataclass(frozen=True)
+class RunRequest:
+    """What one controller run investigates, and the operator's limits for it (the CLI's run options)."""
+    task: str
+    base_url: str | None = None
+    model: str | None = None
+    steps: int = 20
+    timeout: float = 1800
+    text_actions: bool = False
+    command_timeout: float | None = None
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """What every stage of one run shares: its prepared record, evidence, deadline, and result."""
+    record: dict
+    evidence: Evidence
+    deadline: float
+    result: dict
+    command_timeout: float
+
+
 class RunSession:
     """Agent-loop callbacks bound to one worker, evidence store, and run deadline."""
 
-    def __init__(self, record, worker, evidence, deadline, result, text_actions, command_timeout):
-        self.record = record
-        self.command_timeout = command_timeout
+    def __init__(self, context, worker, text_actions):
+        self.record = context.record
+        self.command_timeout = context.command_timeout
+        self.evidence = context.evidence
+        self.deadline = context.deadline
+        self.result = context.result
         self.worker = worker
-        self.evidence = evidence
-        self.deadline = deadline
-        self.result = result
         self.text_actions = text_actions
         self.repetition = RepetitionGuard()
+        self.before = None
 
     def execute(self, command):
         # Compare the complete output stream, not the truncated text shown to the model.
         digest = hashlib.sha256()
-        code, output = self.worker.execute(command, timeout=self.command_timeout, digest=digest)
+        code, output = self.worker.execute(command, timeout=self.command_timeout,
+                                           capture=Capture(digest=digest))
         # Campaigns use this to tell an inference outage from an attempt that did work;
         # a command refused at the run deadline never started, so it does not count.
         self.result['commands'] += self.worker.launched
@@ -164,34 +189,51 @@ class RunSession:
             self.evidence.event({'kind': 'inference_error', 'error': bounded.last_error})
         return msg, fallback
 
+    def snapshot_original(self):
+        self.before = self.worker.export()
+        self.evidence.save('original.json', self.before)
+
+    def run_loop(self, client, model, task, steps):
+        """Run the agent loop with logs captured, always retaining the candidate snapshot."""
+        with (self.evidence.path / 'controller.log').open('w') as log, \
+                contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            options = agent.LoopOptions(execute=self.execute, verify=self.gate, infer=self.infer, steps=steps)
+            try:
+                outcome = agent.run_agent_loop(client, model, task, options)
+            except BaseException:
+                # Retain what we can without replacing the original stop reason (Stalled, Ctrl-C).
+                try:
+                    save_candidate(self.worker, self.before, self.evidence)
+                except Exception as exc:
+                    self.result['export_error'] = str(exc)[:4000]
+                raise
+            save_candidate(self.worker, self.before, self.evidence)
+        return outcome
+
+
+def is_positive_seconds(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value > 0
+
 
 def validated_command_timeout(record, command_timeout):
     """Model commands default to the manifest timeout that prepare/check/verify already use."""
     if command_timeout is None:
         command_timeout = record['config'].get('timeout', 600)
-    if isinstance(command_timeout, bool) or not isinstance(command_timeout, (int, float)) \
-            or not math.isfinite(command_timeout) or command_timeout <= 0:
+    if not is_positive_seconds(command_timeout):
         raise ValueError('Command timeout must be a positive number of seconds')
     return command_timeout
 
 
-def run_loop(session, client, model, task, steps, before, result):
-    """Run the agent loop with logs captured, always retaining the candidate snapshot."""
-    evidence, worker = session.evidence, session.worker
-    with (evidence.path / 'controller.log').open('w') as log, \
-            contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-        try:
-            outcome = agent.run_agent_loop(client, model, task, execute=session.execute,
-                                           verify=session.gate, infer=session.infer, steps=steps)
-        except BaseException:
-            # Retain what we can without replacing the original stop reason (Stalled, Ctrl-C).
-            try:
-                save_candidate(worker, before, evidence)
-            except Exception as exc:
-                result['export_error'] = str(exc)[:4000]
-            raise
-        save_candidate(worker, before, evidence)
-    return outcome
+def validated_run(record, request):
+    """Check run limits and protected verification; return the command timeout."""
+    if request.steps <= 0 or request.timeout <= 0:
+        raise ValueError('Stage 3 requires positive step and run-time limits')
+    command_timeout = validated_command_timeout(record, request.command_timeout)
+    if not record['config'].get('verification') or not record.get('verification_hash'):
+        raise ValueError('Prepare this project with protected verification before running the controller')
+    return command_timeout
 
 
 def runtime_hash():
@@ -204,53 +246,67 @@ def runtime_hash():
     return digest.hexdigest()
 
 
-def run(record, task, artifact_root, base_url=None, model=None, steps=20, timeout=1800,
-        client=None, text_actions=False, command_timeout=None):
-    if steps <= 0 or timeout <= 0:
-        raise ValueError('Stage 3 requires positive step and run-time limits')
-    command_timeout = validated_command_timeout(record, command_timeout)
-    if not record['config'].get('verification') or not record.get('verification_hash'):
-        raise ValueError('Prepare this project with protected verification before running the controller')
-    evidence = Evidence(artifact_root)
-    deadline = time.monotonic() + timeout
-    result = {'runtime_hash': runtime_hash(), 'command_timeout': command_timeout,
-              'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': MAX_RESPONSE_TOKENS,
-              'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
-              'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False, 'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
-              'verification_hash': record['verification_hash'], 'task': task, 'steps': steps,
-              'timeout': timeout, 'text_actions': text_actions, 'baseline_verified': False, 'candidate_verified': False}
-    evidence.save('input.json', dict(record, task=task))
-    outcome = agent.Outcome.FAILED
-    worker = None
-    before = None
-    connected = client is None
-    try:
-        code, output = verify(record, events=evidence.event, deadline=deadline)
-        if code:
-            raise ValueError(f'Protected baseline failed: {output}')
-        result['baseline_verified'] = True
-        if client is None:
-            client, model, base_url = connect(base_url, model, min(agent.LLM_TIMEOUT, timeout))
-        result.update(model=model, base_url=base_url)
-        with Worker(record, evidence.event, deadline) as worker:
-            before = worker.export()
-            evidence.save('original.json', before)
+def initial_result(record, request, command_timeout):
+    """result.json as it stands before the run starts: settings that decide its behavior."""
+    return {'runtime_hash': runtime_hash(), 'command_timeout': command_timeout,
+            'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': MAX_RESPONSE_TOKENS,
+            'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
+            'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False,
+            'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
+            'verification_hash': record['verification_hash'], 'task': request.task, 'steps': request.steps,
+            'timeout': request.timeout, 'text_actions': request.text_actions,
+            'baseline_verified': False, 'candidate_verified': False}
 
-            session = RunSession(record, worker, evidence, deadline, result, text_actions, command_timeout)
-            outcome = run_loop(session, client, model, task, steps, before, result)
+
+def verify_baseline(context):
+    code, output = verify(context.record, events=context.evidence.event, deadline=context.deadline)
+    if code:
+        raise ValueError(f'Protected baseline failed: {output}')
+    context.result['baseline_verified'] = True
+
+
+def investigate(context, request, client):
+    """Verify the baseline, then run the agent loop in a fresh worker; return its outcome."""
+    verify_baseline(context)
+    with contextlib.ExitStack() as cleanup:
+        model, base_url = request.model, request.base_url
+        if client is None:
+            client, model, base_url = connect(base_url, model, min(agent.LLM_TIMEOUT, request.timeout))
+            cleanup.callback(client.close)  # close only a client this run opened
+        context.result.update(model=model, base_url=base_url)
+        with Worker(context.record, context.evidence.event, context.deadline) as worker:
+            session = RunSession(context, worker, request.text_actions)
+            session.snapshot_original()
+            return session.run_loop(client, model, request.task, request.steps)
+
+
+def record_failure(result, exc):
+    result['status'] = 'failed'
+    result['error'] = str(exc)[:4000]
+    if isinstance(exc, Stalled):
+        result['stop_reason'] = 'repeated_command'
+
+
+def run(record, request, artifact_root, client=None):
+    """Run one verified investigation, saving evidence; return the outcome as an exit code.
+
+    A client passed in stays open; a client the run connects itself is closed at the end.
+    """
+    command_timeout = validated_run(record, request)
+    evidence = Evidence(artifact_root)
+    result = initial_result(record, request, command_timeout)
+    context = RunContext(record, evidence, time.monotonic() + request.timeout, result, command_timeout)
+    evidence.save('input.json', dict(record, task=request.task))
+    try:
+        outcome = investigate(context, request, client)
         result['status'] = outcome.name.lower()
     except KeyboardInterrupt:
         outcome = agent.Outcome.INTERRUPTED
         result['status'] = 'interrupted'
     except Exception as exc:
         outcome = agent.Outcome.FAILED
-        result['status'] = 'failed'
-        result['error'] = str(exc)[:4000]
-        if isinstance(exc, Stalled):
-            result['stop_reason'] = 'repeated_command'
+        record_failure(result, exc)
     finally:
-        if connected and client is not None:
-            client.close()
         evidence.save('result.json', result)
         print(f"Run {result['status']}; evidence: {evidence.path}")
     return int(outcome)
