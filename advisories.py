@@ -258,13 +258,23 @@ class LockfileArchive:
             self.problems.append({'lockfile': relative, 'reason': 'rejected archive member'})
 
 
-def inventory_problems(inventory):
-    """Lockfiles the discovery script omitted and its traversal errors; all make a scan incomplete."""
+def is_inventory_record(inventory):
+    """The discovery script's {'omitted': [objects], 'errors': [...]} record."""
     if not isinstance(inventory, dict):
+        return False
+    omitted, errors = inventory.get('omitted'), inventory.get('errors')
+    return isinstance(errors, list) and isinstance(omitted, list) and all(isinstance(i, dict) for i in omitted)
+
+
+def inventory_problems(inventory):
+    """Lockfiles the discovery script omitted and its traversal errors; all make a scan incomplete.
+
+    A missing or malformed inventory is itself a problem, so it can never hide omissions.
+    """
+    if not is_inventory_record(inventory):
         return [{'lockfile': None, 'reason': 'lockfile discovery did not complete'}]
-    omitted = [item for item in inventory.get('omitted', []) if isinstance(item, dict)]
-    errors = [{'lockfile': None, 'reason': f'traversal error: {error}'} for error in inventory.get('errors', [])]
-    return omitted + errors
+    errors = [{'lockfile': None, 'reason': f'traversal error: {error}'} for error in inventory['errors']]
+    return inventory['omitted'] + errors
 
 
 def extract_lockfiles(image, destination):

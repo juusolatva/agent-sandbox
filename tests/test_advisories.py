@@ -204,7 +204,8 @@ class AdvisoryTests(unittest.TestCase):
         for inventory in ({'omitted': [{'lockfile': 'big/go.mod', 'reason': 'larger than 5242880 bytes'}],
                            'errors': []},
                           {'omitted': [], 'errors': ['locked: Permission denied']},
-                          None):
+                          None, {'omitted': None, 'errors': None}, {'omitted': 'big/go.mod', 'errors': []},
+                          {'omitted': ['big/go.mod'], 'errors': []}, {'omitted': []}):
             with self.subTest(inventory=inventory):
                 shutil.rmtree(self.directory / 'lockfiles', ignore_errors=True)
                 (_, found, problems), _ = self.extract((('go.mod', b'module x\n'),), inventory)
