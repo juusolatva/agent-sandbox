@@ -9,6 +9,11 @@ STATE = json.dumps({'image': 'sha256:fixture', 'verification_hash': 'v',
                     'config': {'verification': {'source': 'checks', 'command': 'true'}}})
 
 
+def resume(directory, *limits, runner=None, **options):
+    """campaign.resume with default run settings; the other arguments build its CampaignLimits."""
+    return campaign.resume(directory, campaign.CampaignLimits(*limits, **options), runner=runner)
+
+
 def finished_runner(statuses, calls=None):
     """Runner writing one result.json per attempt with the next status."""
     statuses = iter(statuses)
@@ -38,8 +43,8 @@ class CampaignTests(unittest.TestCase):
                 status = next(statuses)
                 (result / 'result.json').write_text(json.dumps({'status': status}))
                 return 0 if status == 'completed' else 1
-            self.assertEqual(campaign.resume(directory, 3, 1, 1, runner=runner), 'attempt_failed')
-            self.assertEqual(campaign.resume(directory, 3, 1, 1, runner=runner), 'all_completed')
+            self.assertEqual(resume(directory, 3, 1, 1, runner=runner), 'attempt_failed')
+            self.assertEqual(resume(directory, 3, 1, 1, runner=runner), 'all_completed')
             data = json.loads((directory / 'campaign.json').read_text())
             self.assertEqual([len(t['attempts']) for t in data['tasks']], [2, 1])
             self.assertTrue((directory / data['tasks'][0]['attempts'][0]['result']).exists())
@@ -53,14 +58,14 @@ class CampaignTests(unittest.TestCase):
     def test_resume_retries_within_run_budget_and_reports_real_stop_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = self.make(Path(tmp), ['only'])
-            reason = campaign.resume(directory, 4, 1, 1, runner=finished_runner(['failed'] * 3),
+            reason = resume(directory, 4, 1, 1, runner=finished_runner(['failed'] * 3),
                                      max_attempts=3, continue_on_failure=True, stall_limit=5)
             data = json.loads((directory / 'campaign.json').read_text())
             self.assertEqual(len(data['tasks'][0]['attempts']), 3)
             self.assertEqual(reason, 'no_eligible_targets')
         with tempfile.TemporaryDirectory() as tmp:
             directory = self.make(Path(tmp), ['one', 'two'])
-            reason = campaign.resume(directory, 1, 1, 1, runner=finished_runner(['failed']),
+            reason = resume(directory, 1, 1, 1, runner=finished_runner(['failed']),
                                      continue_on_failure=True)
             self.assertEqual(reason, 'run_limit')
 
@@ -69,7 +74,7 @@ class CampaignTests(unittest.TestCase):
             directory = self.make(Path(tmp), ['one', 'two'])
             runner = finished_runner(['interrupted', 'completed'])
             with self.assertRaises(KeyboardInterrupt):
-                campaign.resume(directory, 5, 1, 1, runner=runner, continue_on_failure=True)
+                resume(directory, 5, 1, 1, runner=runner, continue_on_failure=True)
             data = json.loads((directory / 'campaign.json').read_text())
             self.assertEqual(data['stop_reason'], 'interrupted')
             self.assertEqual([len(t['attempts']) for t in data['tasks']], [1, 0])
@@ -84,7 +89,7 @@ class CampaignTests(unittest.TestCase):
                     (Path(artifacts) / 'run' / 'result.json').write_text('{"status":"exhausted"}')
                     (Path(artifacts) / 'run' / 'candidate.json').write_text(content)
                     return 2
-                self.assertEqual(campaign.resume(directory, 1, 1, 1, runner=runner), 'attempt_exhausted')
+                self.assertEqual(resume(directory, 1, 1, 1, runner=runner), 'attempt_exhausted')
                 attempt = json.loads((directory / 'campaign.json').read_text())['tasks'][0]['attempts'][0]
                 self.assertEqual(attempt['status'], 'exhausted')
                 self.assertEqual(attempt['report_status'], 'invalid')
@@ -103,15 +108,21 @@ class CampaignTests(unittest.TestCase):
             unused = finished_runner([])
             for kwargs in ({'stall_limit': 1}, {'stall_limit': 1.5}, {'max_attempts': True}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                    campaign.resume(directory, 1, 1, 1, runner=unused, **kwargs)
+                    resume(directory, 1, 1, 1, runner=unused, **kwargs)
             with self.assertRaises(ValueError):
-                campaign.resume(directory, 1.0, 1, 1, runner=unused)
+                resume(directory, 1.0, 1, 1, runner=unused)
+            for kwargs in ({'budget': '90'}, {'budget': None, 'run_timeout': None}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    campaign.CampaignLimits(**dict({'max_runs': 1, 'run_timeout': 1, 'steps': 1}, **kwargs))
+            with self.assertRaises(ValueError):
+                campaign.Reproducer('true', '15')
 
     def test_command_timeout_is_forwarded_to_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = self.make(Path(tmp), ['one'])
             calls = []
-            campaign.resume(directory, 1, 1, 1, runner=finished_runner(['completed'], calls), command_timeout=90)
+            campaign.resume(directory, campaign.CampaignLimits(1, 1, 1), campaign.RunSettings(command_timeout=90),
+                            finished_runner(['completed'], calls))
             self.assertEqual(calls[0].command_timeout, 90)
 
     def test_unknown_or_malformed_campaign_files_are_rejected(self):
@@ -129,7 +140,7 @@ class CampaignTests(unittest.TestCase):
             for data in bad:
                 campaign.save(directory / 'campaign.json', data)
                 for call in (lambda: campaign.status(directory),
-                             lambda: campaign.resume(directory, 1, 1, 1, runner=finished_runner(['completed']))):
+                             lambda: resume(directory, 1, 1, 1, runner=finished_runner(['completed']))):
                     with self.subTest(data=data), self.assertRaises(ValueError):
                         call()
             legacy = {k: v for k, v in good.items() if k not in ('version', 'prepared_sha256')}
@@ -153,7 +164,7 @@ class CampaignTests(unittest.TestCase):
                 data['tasks'][0]['attempts'] = [{'status': 'failed', 'proposals': relative}]
                 campaign.save(directory / 'campaign.json', data)
                 for call in (lambda: campaign.status(directory),
-                             lambda: campaign.review(directory, 0, 0, 0, 'rejected')):
+                             lambda: campaign.review(directory, campaign.ProposalRef(0, 0, 0), 'rejected')):
                     with self.subTest(name), self.assertRaises(ValueError):
                         call()
 
@@ -161,8 +172,8 @@ class CampaignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = self.make(Path(tmp), ['only'])
             with campaign.locked(directory):
-                for call in (lambda: campaign.resume(directory, 1, 1, 1, runner=finished_runner(['completed'])),
-                             lambda: campaign.review(directory, 0, 0, 0, 'rejected')):
+                for call in (lambda: resume(directory, 1, 1, 1, runner=finished_runner(['completed'])),
+                             lambda: campaign.review(directory, campaign.ProposalRef(0, 0, 0), 'rejected')):
                     with self.assertRaises(ValueError) as caught:
                         call()
                     self.assertIn(str(directory / '.lock'), str(caught.exception))
@@ -218,13 +229,13 @@ class CampaignTests(unittest.TestCase):
                     self.bundle = bundle
                 def execute(self, command, timeout):
                     return (1 if len(workers) == 1 else 0), 'diagnostic'
-            path = campaign.replay(root, 'runs/0/attempt/run', 'test command', worker_class=FakeWorker)
+            path = campaign.replay(root, 'runs/0/attempt/run', campaign.Reproducer('test command'), worker_class=FakeWorker)
             report = json.loads((root / path / 'replay.json').read_text())
             self.assertEqual(report['status'], 'failure_then_pass')
             self.assertEqual(len(workers), 2)
             self.assertIn('snapshot_sha256', report['results']['original'])
             with self.assertRaises(ValueError):
-                campaign.replay(root, '../outside', 'test', worker_class=FakeWorker)
+                campaign.replay(root, '../outside', campaign.Reproducer('test'), worker_class=FakeWorker)
 
     def test_attempt_limit_prevents_unbounded_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +248,7 @@ class CampaignTests(unittest.TestCase):
                 calls.append(True)
                 return 1
             for _ in range(4):
-                campaign.resume(root / 'campaign', 1, 1, 1, runner=runner, max_attempts=2)
+                resume(root / 'campaign', 1, 1, 1, runner=runner, max_attempts=2)
             self.assertEqual(len(calls), 2)
             data = json.loads((root / 'campaign' / 'campaign.json').read_text())
             self.assertEqual(data['stop_reason'], 'no_eligible_targets')
@@ -260,16 +271,16 @@ class CampaignTests(unittest.TestCase):
                 (run / 'result.json').write_text('{"status":"exhausted"}')
                 (run / 'candidate.json').write_text(json.dumps(report_bundle(finding_report())))
                 return 2
-            campaign.resume(directory, 1, 1, 1, runner=runner)
-            campaign.resume(directory, 1, 1, 1, runner=runner)
+            resume(directory, 1, 1, 1, runner=runner)
+            resume(directory, 1, 1, 1, runner=runner)
             self.assertTrue(prompts[0].startswith('parser'))
             self.assertTrue(prompts[1].startswith('decoder'))
-            campaign.resume(directory, 2, 1, 1, runner=runner, continue_on_failure=True)
+            resume(directory, 2, 1, 1, runner=runner, continue_on_failure=True)
             state = campaign.status(directory)
             self.assertTrue(all(t['stalled'] and t['attempted_at'] for t in state['campaign']['tasks']))
             self.assertEqual(len(state['proposed_findings']), 1)
             self.assertFalse((directory / 'findings.json').exists())
-            campaign.review(directory, 0, 0, 0, 'rejected')
+            campaign.review(directory, campaign.ProposalRef(0, 0, 0), 'rejected')
             ledger = json.loads((directory / 'findings.json').read_text())
             self.assertEqual(ledger[0]['observations'][0]['status'], 'rejected')
 
@@ -287,7 +298,7 @@ class CampaignTests(unittest.TestCase):
             return 2
         with tempfile.TemporaryDirectory() as tmp:
             directory = self.make(Path(tmp), ['only'])
-            campaign.resume(directory, 5, 1, 1, runner=runner, max_attempts=5,
+            resume(directory, 5, 1, 1, runner=runner, max_attempts=5,
                             continue_on_failure=True, stall_limit=stall_limit)
             return json.loads((directory / 'campaign.json').read_text())['tasks'][0]
 
@@ -348,11 +359,11 @@ class CampaignTests(unittest.TestCase):
                 (run / 'result.json').write_text('{"status":"exhausted"}')
                 (run / 'candidate.json').write_text(json.dumps(report_bundle(report)))
                 return 2
-            campaign.resume(directory, 1, 1, 1, runner=runner)
+            resume(directory, 1, 1, 1, runner=runner)
             groups = campaign.status(directory)['proposed_findings'].values()
             leak = next(g for g in groups if g['title'] == 'Leak')['observations'][0]
             self.assertEqual((leak['target'], leak['attempt'], leak['finding']), (0, 0, 1))
-            campaign.review(directory, leak['target'], leak['attempt'], leak['finding'], 'rejected')
+            campaign.review(directory, campaign.ProposalRef(leak['target'], leak['attempt'], leak['finding']), 'rejected')
             ledger = json.loads((directory / 'findings.json').read_text())
             self.assertEqual(ledger[0]['observations'][0]['title'], 'Leak')
 
@@ -364,10 +375,10 @@ class CampaignTests(unittest.TestCase):
             directory = root / 'campaign'
             campaign.create(directory, root / 'state', root / 'tasks')
             with self.assertRaises(ValueError):
-                campaign.resume(directory, 1, 1, 1, budget=float('nan'))
+                resume(directory, 1, 1, 1, budget=float('nan'))
             (directory / 'prepared.json').write_text('{"changed":true}')
             with self.assertRaises(ValueError):
-                campaign.resume(directory, 1, 1, 1)
+                resume(directory, 1, 1, 1)
 
     def test_deadline_stops_selection_and_interruption_is_durable(self):
         from unittest.mock import patch
@@ -382,12 +393,12 @@ class CampaignTests(unittest.TestCase):
                 calls.append(request.timeout)
                 raise KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
-                campaign.resume(directory, 1, 10, 2, runner=runner, budget=3)
+                resume(directory, 1, 10, 2, runner=runner, budget=3)
             data = json.loads((directory / 'campaign.json').read_text())
             self.assertEqual(data['stop_reason'], 'interrupted')
             self.assertEqual(data['tasks'][0]['attempts'][0]['status'], 'interrupted')
             self.assertLessEqual(calls[0], 3)
             with patch('campaign.time.monotonic', side_effect=[0, 2]):
-                reason = campaign.resume(directory, 2, 10, 2, runner=runner, budget=1)
+                reason = resume(directory, 2, 10, 2, runner=runner, budget=1)
             self.assertEqual(reason, 'time_budget')
             self.assertEqual(len(calls), 1)

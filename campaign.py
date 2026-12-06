@@ -1,5 +1,6 @@
 """Durable, bounded campaigns built from independent investigation runs."""
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -7,9 +8,10 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from typing import NamedTuple
 import uuid
 
-from investigation import REPORT_NAME, REPORT_PROMPT, import_report
+from investigation import REPORT_NAME, REPORT_PROMPT, import_report, is_text
 
 CAMPAIGN_FILE = 'campaign.json'
 PREPARED_FILE = 'prepared.json'
@@ -166,11 +168,11 @@ def check_prepared(campaign, record):
 def parse_target(task):
     """Normalize a task string or {task, scope, priority} object into a campaign target."""
     task = {'task': task} if isinstance(task, str) else task
-    if not isinstance(task, dict) or not isinstance(task.get('task'), str) or not task['task'].strip():
+    if not has_text(task, 'task'):
         raise ValueError('Every target requires a nonempty task')
     scope = task.get('scope', task['task'])
     priority = task.get('priority', 0)
-    if not isinstance(scope, str) or not scope.strip() or type(priority) is not int:
+    if not is_text(scope) or type(priority) is not int:
         raise ValueError('Scope must be text and priority must be an integer')
     return {'task': task['task'], 'scope': scope, 'priority': priority, 'attempts': []}
 
@@ -185,21 +187,25 @@ def validate_state(state):
 
 def has_text(mapping, *keys):
     """True when mapping is an object whose keys all hold nonblank strings."""
-    return isinstance(mapping, dict) and all(isinstance(mapping.get(k), str) and mapping[k].strip() for k in keys)
+    return isinstance(mapping, dict) and all(is_text(mapping.get(k)) for k in keys)
+
+
+def unique_targets(tasks):
+    """Parse each task, keeping the first of any targets with the same task and scope."""
+    if not isinstance(tasks, list) or not 0 < len(tasks) <= 1000:
+        raise ValueError('Tasks must be a nonempty JSON array of at most 1000 targets')
+    targets = {}
+    for task in tasks:
+        target = parse_target(task)
+        targets.setdefault((target['task'], target['scope']), target)
+    return list(targets.values())
 
 
 def create(directory, state_path, tasks_path):
     directory = Path(directory)
     state = json.loads(Path(state_path).read_bytes())
     validate_state(state)
-    tasks = json.loads(Path(tasks_path).read_text())
-    if not isinstance(tasks, list) or not tasks or len(tasks) > 1000:
-        raise ValueError('Tasks must be a nonempty JSON array of at most 1000 targets')
-    targets = []
-    for task in tasks:
-        target = parse_target(task)
-        if not any(t['task'] == target['task'] and t['scope'] == target['scope'] for t in targets):
-            targets.append(target)
+    targets = unique_targets(json.loads(Path(tasks_path).read_text()))
     directory.mkdir(parents=True, exist_ok=False)
     save(directory / PREPARED_FILE, state)
     save(directory / CAMPAIGN_FILE, {'version': 2, 'prepared_sha256': prepared_digest(state),
@@ -251,9 +257,9 @@ def mark_stale_attempts(campaign):
 def attempt_status(result, code):
     """Accept only known run statuses; completion also requires a zero exit code."""
     status = result.get('status', 'failed')
-    if status not in RUN_STATUSES or (status == 'completed' and code != 0):
+    if status == 'completed' and code != 0:
         return 'failed'
-    return status
+    return status if status in RUN_STATUSES else 'failed'
 
 
 # Result fields copied into attempts for stall detection, with their required types.
@@ -284,36 +290,6 @@ def mark_stall(item, attempt, stall_limit):
         attempt['reason'] = 'No progress across attempts: repeated commands or unchanged candidates'
 
 
-def run_attempt(directory, path, campaign, index, launch, remaining, stall_limit):
-    """Run one durable attempt for target index, saving state before and after."""
-    item = campaign['tasks'][index]
-    attempt_dir = directory / 'runs' / str(index) / uuid.uuid4().hex
-    attempt_dir.mkdir(parents=True)
-    attempt = {'status': 'running', 'artifacts': str(attempt_dir.relative_to(directory)), 'started': time.time()}
-    item['attempts'].append(attempt)
-    save(path, campaign)
-    try:
-        code = launch(item, attempt_dir, remaining)
-        results = list(attempt_dir.glob('*/result.json'))
-        result = json.loads(results[0].read_text()) if len(results) == 1 else {}
-        result = result if isinstance(result, dict) else {}
-        attempt.update(status=attempt_status(result, code), exit_code=code,
-                       result=str(results[0].relative_to(directory)) if len(results) == 1 else None)
-        attempt.update({key: result[key] for key, kind in STALL_FIELDS.items() if type(result.get(key)) is kind})
-        if attempt['result']:
-            attempt['report_status'] = collect_report(directory, attempt)['status']
-        item['attempted_at'] = time.time()
-        mark_stall(item, attempt, stall_limit)
-    except BaseException:
-        attempt.update(status='interrupted', reason='Controller interrupted during attempt')
-        campaign['stop_reason'] = 'interrupted'
-        save(path, campaign)
-        raise
-    attempt['finished'] = time.time()
-    save(path, campaign)
-    return attempt
-
-
 def final_stop_reason(campaign, max_attempts):
     tasks = campaign['tasks']
     if all(is_completed(t) for t in tasks):
@@ -331,95 +307,207 @@ def next_target(campaign, max_attempts):
     return min(eligible, key=lambda pair: (len(pair[1]['attempts']), -pair[1].get('priority', 0), pair[0]))[0]
 
 
-def validated_budget(max_runs, run_timeout, steps, max_attempts, budget, stall_limit):
-    """Check campaign limits and return the overall time budget in seconds."""
-    if any(type(v) is not int for v in (max_runs, steps, max_attempts, stall_limit)):
-        raise ValueError('Run, step, attempt, and stall limits must be integers')
-    if stall_limit < 2:
-        raise ValueError('Stall limit must be at least 2: it compares candidates across attempts')
-    budget = max_runs * run_timeout if budget is None else budget
-    if any(isinstance(v, bool) or not math.isfinite(v) or v <= 0 for v in
-           (max_runs, run_timeout, steps, max_attempts, budget)):
-        raise ValueError('Campaign limits must be finite and positive')
-    return budget
+def is_positive_number(value):
+    """True for a finite number above zero; a JSON boolean is not a number here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value > 0
 
 
-def run_targets(directory, path, campaign, launch, deadline, max_runs, max_attempts,
-                stall_limit, continue_on_failure):
-    """Run attempts until a limit stops the campaign, setting its stop_reason."""
-    count = 0
-    # Re-select after every attempt so retries use the remaining run budget.
-    while (index := next_target(campaign, max_attempts)) is not None:
-        if count >= max_runs:
-            campaign['stop_reason'] = 'run_limit'
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            campaign['stop_reason'] = 'time_budget'
-            return
-        attempt = run_attempt(directory, path, campaign, index, launch, remaining, stall_limit)
-        count += 1
-        if attempt['status'] == 'interrupted':
-            # The controller converts Ctrl-C/SIGTERM into an interrupted run; stop everything.
-            campaign['stop_reason'] = 'interrupted'
-            save(path, campaign)
-            raise KeyboardInterrupt
-        if attempt['status'] != 'completed' and not continue_on_failure:
-            campaign['stop_reason'] = 'attempt_' + attempt['status']
-            return
+@dataclass(frozen=True)
+class CampaignLimits:
+    """Operator limits for one resume, checked when they are created.
+
+    budget is the overall time in seconds and defaults to max_runs * run_timeout;
+    run_timeout and steps bound each attempt's controller run.
+    """
+    max_runs: int
+    run_timeout: float
+    steps: int
+    max_attempts: int = 3
+    budget: float | None = None
+    stall_limit: int = 2
+    continue_on_failure: bool = False
+
+    def __post_init__(self):
+        self.check_counts()
+        self.check_positive()
+
+    def check_counts(self):
+        if any(type(v) is not int for v in (self.max_runs, self.steps, self.max_attempts, self.stall_limit)):
+            raise ValueError('Run, step, attempt, and stall limits must be integers')
+        if self.stall_limit < 2:
+            raise ValueError('Stall limit must be at least 2: it compares candidates across attempts')
+
+    def check_positive(self):
+        base = (self.max_runs, self.run_timeout, self.steps, self.max_attempts)
+        # seconds is checked last: its default multiplies by run_timeout.
+        if not all(map(is_positive_number, base)) or not is_positive_number(self.seconds):
+            raise ValueError('Campaign limits must be finite and positive')
+
+    @property
+    def seconds(self):
+        return self.max_runs * self.run_timeout if self.budget is None else self.budget
+
+    def record(self):
+        """The limits as saved in campaign.json's last_budget."""
+        return {'runs': self.max_runs, 'seconds': self.seconds, 'steps_per_run': self.steps,
+                'max_attempts': self.max_attempts, 'stall_limit': self.stall_limit}
 
 
-def resume(directory, max_runs, run_timeout, steps, base_url=None, model=None, text_actions=False,
-           runner=None, max_attempts=3, budget=None, continue_on_failure=False, stall_limit=2,
-           command_timeout=None):
-    budget = validated_budget(max_runs, run_timeout, steps, max_attempts, budget, stall_limit)
+@dataclass(frozen=True)
+class RunSettings:
+    """Inference choices passed unchanged to every attempt's controller run."""
+    base_url: str | None = None
+    model: str | None = None
+    text_actions: bool = False
+    command_timeout: float | None = None
+
+
+class CampaignRun:
+    """One locked resume: the campaign state, its limits, and how attempts are launched.
+
+    launch(target, attempt_dir, remaining_seconds) runs one attempt and returns its exit code.
+    """
+
+    def __init__(self, directory, campaign, limits, launch):
+        self.directory = directory
+        self.path = directory / CAMPAIGN_FILE
+        self.campaign = campaign
+        self.limits = limits
+        self.launch = launch
+
+    def save(self):
+        save(self.path, self.campaign)
+
+    def stop(self, reason):
+        self.campaign['stop_reason'] = reason
+
+    def run(self):
+        """Run attempts within the limits, then record and return the final stop reason."""
+        mark_stale_attempts(self.campaign)
+        self.stop('running')
+        self.campaign['last_budget'] = self.limits.record()
+        self.save()
+        self.run_targets(time.monotonic() + self.limits.seconds)
+        self.stop(final_stop_reason(self.campaign, self.limits.max_attempts))
+        self.save()
+        return self.campaign['stop_reason']
+
+    def run_targets(self, deadline):
+        """Run attempts until a limit stops the campaign, setting its stop_reason."""
+        count = 0
+        # Re-select after every attempt so retries use the remaining run budget.
+        while (index := next_target(self.campaign, self.limits.max_attempts)) is not None:
+            if count >= self.limits.max_runs:
+                return self.stop('run_limit')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.stop('time_budget')
+            attempt = self.run_attempt(index, remaining)
+            count += 1
+            if attempt['status'] == 'interrupted':
+                # The controller converts Ctrl-C/SIGTERM into an interrupted run; stop everything.
+                self.stop('interrupted')
+                self.save()
+                raise KeyboardInterrupt
+            if attempt['status'] != 'completed' and not self.limits.continue_on_failure:
+                return self.stop('attempt_' + attempt['status'])
+
+    def run_attempt(self, index, remaining):
+        """Run one durable attempt for target index, saving state before and after."""
+        item = self.campaign['tasks'][index]
+        attempt_dir = self.directory / 'runs' / str(index) / uuid.uuid4().hex
+        attempt_dir.mkdir(parents=True)
+        attempt = {'status': 'running', 'artifacts': str(attempt_dir.relative_to(self.directory)),
+                   'started': time.time()}
+        item['attempts'].append(attempt)
+        self.save()
+        try:
+            code = self.launch(item, attempt_dir, remaining)
+            self.record_outcome(attempt, attempt_dir, code)
+            item['attempted_at'] = time.time()
+            mark_stall(item, attempt, self.limits.stall_limit)
+        except BaseException:
+            attempt.update(status='interrupted', reason='Controller interrupted during attempt')
+            self.stop('interrupted')
+            self.save()
+            raise
+        attempt['finished'] = time.time()
+        self.save()
+        return attempt
+
+    def record_outcome(self, attempt, attempt_dir, code):
+        """Copy the run's status and stall fields into the attempt and import its report."""
+        results = list(attempt_dir.glob('*/result.json'))
+        result = json.loads(results[0].read_text()) if len(results) == 1 else {}
+        result = result if isinstance(result, dict) else {}
+        attempt.update(status=attempt_status(result, code), exit_code=code,
+                       result=str(results[0].relative_to(self.directory)) if len(results) == 1 else None)
+        attempt.update({key: result[key] for key, kind in STALL_FIELDS.items() if type(result.get(key)) is kind})
+        if attempt['result']:
+            attempt['report_status'] = collect_report(self.directory, attempt)['status']
+
+
+def target_prompt(item):
+    return item['task'] + '\nAssigned scope: ' + item.get('scope', item['task']) + REPORT_PROMPT
+
+
+def resume(directory, limits, settings=None, runner=None):
+    """Run attempts until limits or completion stop the campaign; return the stop reason.
+
+    runner(record, request, artifacts) runs one attempt and defaults to controller.run.
+    """
+    from controller import RunRequest
+    if runner is None:
+        from controller import run as runner
+    settings = settings or RunSettings()
     directory = Path(directory)
     # Exclusive lock prevents concurrent controllers from claiming the same task.
     with locked(directory):
-        path = directory / CAMPAIGN_FILE
         campaign = load_campaign(directory)
         record = load_prepared(directory)
         check_prepared(campaign, record)
-        from controller import RunRequest
-        if runner is None:
-            from controller import run as runner
 
         def launch(item, attempt_dir, remaining):
-            prompt = item['task'] + '\nAssigned scope: ' + item.get('scope', item['task']) + REPORT_PROMPT
-            request = RunRequest(prompt, base_url=base_url, model=model, steps=steps,
-                                 timeout=min(run_timeout, remaining), text_actions=text_actions,
-                                 command_timeout=command_timeout)
+            request = RunRequest(target_prompt(item), base_url=settings.base_url, model=settings.model,
+                                 steps=limits.steps, timeout=min(limits.run_timeout, remaining),
+                                 text_actions=settings.text_actions, command_timeout=settings.command_timeout)
             return runner(record, request, str(attempt_dir))
 
-        mark_stale_attempts(campaign)
-        campaign['stop_reason'] = 'running'
-        campaign['last_budget'] = {'runs': max_runs, 'seconds': budget, 'steps_per_run': steps,
-                                   'max_attempts': max_attempts, 'stall_limit': stall_limit}
-        save(path, campaign)
-        run_targets(directory, path, campaign, launch, time.monotonic() + budget, max_runs,
-                    max_attempts, stall_limit, continue_on_failure)
-        campaign['stop_reason'] = final_stop_reason(campaign, max_attempts)
-        save(path, campaign)
-        return campaign['stop_reason']
+        return CampaignRun(directory, campaign, limits, launch).run()
 
 
 def validate_finding(root, finding):
     """Validate an operator finding and its links to existing run artifacts under root."""
-    required = FINDING_FIELDS
-    if not isinstance(finding, dict) or any(k not in finding for k in required):
+    check_finding_fields(finding)
+    evidence = finding['evidence']
+    if not isinstance(evidence, list) or not evidence:
+        raise ValueError('Evidence must be a nonempty list of campaign artifact paths')
+    for name in evidence:
+        check_evidence_path(root, name)
+
+
+def has_fields(mapping, keys):
+    return isinstance(mapping, dict) and all(k in mapping for k in keys)
+
+
+def check_finding_fields(finding):
+    if not has_fields(finding, FINDING_FIELDS):
         raise ValueError('Finding requires title, location, root_cause, status, and evidence')
-    if any(not isinstance(finding[k], str) or not finding[k].strip() for k in required[:-1]):
+    if not has_text(finding, *FINDING_FIELDS[:-1]):
         raise ValueError('Finding fields must be nonempty strings')
     if finding['status'] not in FINDING_STATUSES:
         raise ValueError('Invalid finding status')
-    if not isinstance(finding['evidence'], list) or not finding['evidence']:
-        raise ValueError('Evidence must be a nonempty list of campaign artifact paths')
-    for name in finding['evidence']:
-        if not isinstance(name, str) or Path(name).is_absolute():
-            raise ValueError('Evidence paths must be relative to the campaign')
-        target = (root / name).resolve()
-        if not target.is_relative_to(root / 'runs') or not target.is_file():
-            raise ValueError('Evidence must refer to an existing run artifact')
+
+
+def check_evidence_path(root, name):
+    """Accept only a relative path to an existing file under root/runs, after resolving links."""
+    if not isinstance(name, str) or Path(name).is_absolute():
+        raise ValueError('Evidence paths must be relative to the campaign')
+    target = (root / name).resolve()
+    if not target.is_relative_to(root / 'runs') or not target.is_file():
+        raise ValueError('Evidence must refer to an existing run artifact')
 
 
 def record_finding(directory, finding):
@@ -454,44 +542,68 @@ def append_finding(directory, finding):
     return existing['id']
 
 
-def replay(directory, attempt_path, command, timeout=600, worker_class=None):
-    """Replay an operator-selected command on original and candidate snapshots."""
-    if not isinstance(command, str) or not command.strip() or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError('Replay requires a command and a positive timeout')
+@dataclass(frozen=True)
+class Reproducer:
+    """An operator-selected command and its per-snapshot timeout in seconds."""
+    command: str
+    timeout: float = 600
+
+    def __post_init__(self):
+        if not is_text(self.command) or not is_positive_number(self.timeout):
+            raise ValueError('Replay requires a command and a positive timeout')
+
+
+def load_replay_bundles(directory, campaign, attempt):
+    """Load the original and candidate snapshots of a run recorded in the campaign."""
+    known = [directory / a['result'] for t in campaign['tasks'] for a in t['attempts'] if a.get('result')]
+    if attempt / 'result.json' not in known:
+        raise ValueError('Replay must select a recorded run artifact directory')
+    from execution import transfer
+    bundles = {}
+    for side in ('original', 'candidate'):
+        with (attempt / (side + '.json')).open('rb') as stream:
+            bundles[side] = transfer.load(stream)
+    return bundles
+
+
+def replay_snapshot(worker_class, record, reproducer, bundle):
+    """Run the reproducer on one snapshot in a fresh worker; return its result entry."""
+    with worker_class(record, deadline=time.monotonic() + reproducer.timeout) as worker:
+        worker.restore(bundle)
+        code, output = worker.execute(reproducer.command, timeout=reproducer.timeout)
+    return {'code': code, 'output': output,
+            'snapshot_sha256': hashlib.sha256(json.dumps(bundle, sort_keys=True).encode()).hexdigest()}
+
+
+def replay_status(results):
+    """failure_then_pass only when the original fails (without timing out) and the candidate passes."""
+    before, after = results['original']['code'], results['candidate']['code']
+    original_failed = before > 0 and before != 124
+    return 'failure_then_pass' if original_failed and after == 0 else 'no_failure_then_pass'
+
+
+def replay(directory, attempt_path, reproducer, worker_class=None):
+    """Replay an operator-selected reproducer on original and candidate snapshots."""
     directory = Path(directory).resolve()
     attempt = (directory / attempt_path).resolve()
     with locked(directory):
         campaign = load_campaign(directory)
-        known = [directory / a['result'] for t in campaign['tasks'] for a in t['attempts'] if a.get('result')]
-        if attempt / 'result.json' not in known:
-            raise ValueError('Replay must select a recorded run artifact directory')
-        from execution import transfer
-        bundles = {}
-        for side in ('original', 'candidate'):
-            with (attempt / (side + '.json')).open('rb') as stream:
-                bundles[side] = transfer.load(stream)
+        bundles = load_replay_bundles(directory, campaign, attempt)
         record = load_prepared(directory)
         check_prepared(campaign, record)
         if worker_class is None:
             from execution import Worker as worker_class
-        report = {'command': command, 'timeout': timeout, 'run': attempt_path, 'results': {},
-                  'status': 'running', 'image': record.get('image'),
+        report = {'command': reproducer.command, 'timeout': reproducer.timeout, 'run': attempt_path,
+                  'results': {}, 'status': 'running', 'image': record.get('image'),
                   'verification_hash': record.get('verification_hash'), 'started': time.time()}
         replay_dir = directory / 'runs' / 'replays' / uuid.uuid4().hex
         replay_dir.mkdir(parents=True)
         save(replay_dir / REPLAY_FILE, report)
         try:
             for side, bundle in bundles.items():
-                with worker_class(record, deadline=time.monotonic() + timeout) as worker:
-                    worker.restore(bundle)
-                    code, output = worker.execute(command, timeout=timeout)
-                    report['results'][side] = {'code': code, 'output': output,
-                        'snapshot_sha256': hashlib.sha256(json.dumps(bundle, sort_keys=True).encode()).hexdigest()}
-                    save(replay_dir / REPLAY_FILE, report)
-            before = report['results']['original']['code']
-            after = report['results']['candidate']['code']
-            report['status'] = ('failure_then_pass' if before > 0 and before != 124 and after == 0
-                                else 'no_failure_then_pass')
+                report['results'][side] = replay_snapshot(worker_class, record, reproducer, bundle)
+                save(replay_dir / REPLAY_FILE, report)
+            report['status'] = replay_status(report['results'])
         except BaseException:
             report['status'] = 'interrupted_or_failed'
             raise
@@ -519,17 +631,24 @@ def status(directory):
     return {'campaign': data, 'proposed_findings': groups}
 
 
-def review(directory, target, attempt, finding, decision):
+class ProposalRef(NamedTuple):
+    """Indices of one proposed finding, as listed by status()."""
+    target: int
+    attempt: int
+    finding: int
+
+
+def review(directory, ref, decision):
     """Record an operator decision on a proposal; one lock covers the read and the write."""
     directory = Path(directory)
     with locked(directory):
         data = load_campaign(directory)
         try:
-            if min(target, attempt, finding) < 0:
+            if min(ref) < 0:
                 raise IndexError
-            entry = data['tasks'][target]['attempts'][attempt]
+            entry = data['tasks'][ref.target]['attempts'][ref.attempt]
             report = load_entries(run_file(directory, entry['proposals']), PROPOSAL_TYPES, 'findings')
-            proposal = report['findings'][finding]
+            proposal = report['findings'][ref.finding]
         except (IndexError, KeyError) as exc:
             raise ValueError('Select an existing target, attempt, and proposed finding') from exc
         return append_finding(directory, dict(proposal, status=decision))

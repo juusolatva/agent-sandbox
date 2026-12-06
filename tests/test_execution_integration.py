@@ -168,7 +168,7 @@ class DockerBoundaryTests(unittest.TestCase):
                 request = controller.RunRequest(request.task, model='fake', steps=request.steps,
                                                 timeout=request.timeout, text_actions=True)
                 return controller.run(record, request, artifacts, client=client)
-            self.assertEqual(campaign.resume(directory, 1, 90, 3, runner=runner), 'all_completed')
+            self.assertEqual(campaign.resume(directory, campaign.CampaignLimits(1, 90, 3), runner=runner), 'all_completed')
             state = campaign.status(directory)
             attempt = state['campaign']['tasks'][0]['attempts'][0]
             self.assertEqual(attempt['report_status'], 'imported')
@@ -176,16 +176,16 @@ class DockerBoundaryTests(unittest.TestCase):
             self.assertFalse((directory / 'findings.json').exists())
             run = str(Path(attempt['result']).parent)
             command = 'python3 -c "from pathlib import Path; assert Path(\'evidence.txt\').read_text() == \'evidence\'"'
-            replay_path = campaign.replay(directory, run, command, timeout=60)
+            replay_path = campaign.replay(directory, run, campaign.Reproducer(command, 60))
             report = json.loads((directory / replay_path / 'replay.json').read_text())
             self.assertEqual(report['status'], 'failure_then_pass')
             self.assertIn('FileNotFoundError', report['results']['original']['output'])
             self.assertEqual(report['results']['candidate']['code'], 0)
-            timeout_path = campaign.replay(directory, run, 'sleep 5', timeout=.5)
+            timeout_path = campaign.replay(directory, run, campaign.Reproducer('sleep 5', .5))
             timed = json.loads((directory / timeout_path / 'replay.json').read_text())
             self.assertEqual(timed['status'], 'no_failure_then_pass')
             self.assertEqual([r['code'] for r in timed['results'].values()], [124, 124])
-            campaign.review(directory, 0, 0, 0, 'rejected')
+            campaign.review(directory, campaign.ProposalRef(0, 0, 0), 'rejected')
             self.assertTrue((directory / 'findings.json').exists())
 
     def test_controller_stops_repeated_commands_with_artifacts(self):

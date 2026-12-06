@@ -121,14 +121,15 @@ class CliTests(unittest.TestCase):
                                           '--command-timeout', '20')
         self.assertEqual(code, 1)
         self.assertIn('Campaign stopped: time_budget', stdout)
-        resume.assert_called_once_with(str(self.camp), 4, 30.0, 7, None, 'm', True, max_attempts=2, budget=90.0,
-                                       continue_on_failure=True, stall_limit=3, command_timeout=20.0)
+        limits = campaign.CampaignLimits(4, 30.0, 7, max_attempts=2, budget=90.0, stall_limit=3,
+                                         continue_on_failure=True)
+        settings = campaign.RunSettings(model='m', text_actions=True, command_timeout=20.0)
+        resume.assert_called_once_with(str(self.camp), limits, settings)
 
     def test_campaign_resume_succeeds_only_when_all_completed(self):
         with patch.object(campaign, 'resume', return_value='all_completed') as resume:
             self.assertEqual(self.invoke('campaign', 'resume', str(self.camp), '--max-runs', '1')[0], 0)
-        resume.assert_called_once_with(str(self.camp), 1, 1800.0, 20, None, None, False, max_attempts=3, budget=None,
-                                       continue_on_failure=False, stall_limit=2, command_timeout=None)
+        resume.assert_called_once_with(str(self.camp), campaign.CampaignLimits(1, 1800.0, 20), campaign.RunSettings())
 
     def test_interrupts_and_malformed_state_exit_cleanly(self):
         with patch.object(controller, 'run', side_effect=KeyboardInterrupt):
@@ -185,7 +186,7 @@ class CliTests(unittest.TestCase):
         with patch.object(campaign, 'review', return_value='finding-id') as review:
             _, stdout, _ = self.invoke('campaign', 'review', 'camp', '0', '1', '2', '--status', 'rejected')
         self.assertEqual(stdout, 'finding-id\n')
-        review.assert_called_once_with('camp', 0, 1, 2, 'rejected')
+        review.assert_called_once_with('camp', campaign.ProposalRef(0, 1, 2), 'rejected')
 
     def test_campaign_review_requires_known_status(self):
         with patch.object(campaign, 'review') as review:
@@ -204,7 +205,7 @@ class CliTests(unittest.TestCase):
         with patch.object(campaign, 'replay', return_value='runs/replays/x') as replay:
             _, stdout, _ = self.invoke('campaign', 'replay', str(self.camp), 'runs/0/a', str(reproducer), '--timeout', '15')
         self.assertEqual(stdout, 'runs/replays/x\n')
-        replay.assert_called_once_with(str(self.camp), 'runs/0/a', 'python3 -m pytest -x\n', 15.0)
+        replay.assert_called_once_with(str(self.camp), 'runs/0/a', campaign.Reproducer('python3 -m pytest -x\n', 15.0))
 
     def test_advisories_fetch_forwards_ecosystems(self):
         metadata = {'fetched_at': 'now', 'databases': {'Go': {}}}

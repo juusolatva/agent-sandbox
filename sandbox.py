@@ -430,18 +430,22 @@ def run_campaign_command(args):
     elif args.campaign_command == 'status':
         print(json.dumps(campaign.status(args.directory), indent=2))
     elif args.campaign_command == 'review':
-        print(campaign.review(args.directory, args.target, args.attempt, args.finding, args.status))
+        ref = campaign.ProposalRef(args.target, args.attempt, args.finding)
+        print(campaign.review(args.directory, ref, args.status))
     elif args.campaign_command == 'replay':
         load_state(Path(args.directory) / campaign.PREPARED_FILE)
-        print(campaign.replay(args.directory, args.run, Path(args.reproducer).read_text(), args.timeout))
+        reproducer = campaign.Reproducer(Path(args.reproducer).read_text(), args.timeout)
+        print(campaign.replay(args.directory, args.run, reproducer))
     elif args.campaign_command == 'finding':
         print(campaign.record_finding(args.directory, json.loads(Path(args.finding).read_text())))
     else:
         load_state(Path(args.directory) / campaign.PREPARED_FILE)
-        reason = campaign.resume(args.directory, args.max_runs, args.timeout, args.steps,
-                                 args.base_url, args.model, args.text_actions, max_attempts=args.max_attempts,
-                                 budget=args.budget, continue_on_failure=args.continue_on_failure,
-                                 stall_limit=args.stall_limit, command_timeout=args.command_timeout)
+        limits = campaign.CampaignLimits(args.max_runs, args.timeout, args.steps, max_attempts=args.max_attempts,
+                                         budget=args.budget, stall_limit=args.stall_limit,
+                                         continue_on_failure=args.continue_on_failure)
+        settings = campaign.RunSettings(base_url=args.base_url, model=args.model, text_actions=args.text_actions,
+                                        command_timeout=args.command_timeout)
+        reason = campaign.resume(args.directory, limits, settings)
         print(f'Campaign stopped: {reason}')
         raise SystemExit(0 if reason == 'all_completed' else 1)
 
