@@ -7,6 +7,7 @@ a prepared image (networking disabled) and checks them against a verified
 snapshot with OSV-Scanner in offline mode. A scan never falls back to the network;
 checks that cannot run are reported as unavailable rather than as clean.
 """
+from dataclasses import dataclass
 import datetime
 import hashlib
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+from typing import NamedTuple
 import urllib.request
 import uuid
 import zipfile
@@ -189,18 +191,20 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
 """
 
 
-def extract_lockfiles(image, destination):
-    """Copy recognised lockfiles out of a prepared image, run without networking.
+class Lockfiles(NamedTuple):
+    """Lockfiles copied out of an image: where they are, their relative paths, and scan gaps."""
+    root: Path
+    files: list
+    problems: list
 
-    Returns (root, lockfiles, problems); problems lists every recognised lockfile
-    that was omitted and every traversal error, each making the scan incomplete.
-    """
+
+def run_discovery(image, archive):
+    """Write the image's recognised lockfiles to archive as a tar stream, without networking."""
     from execution import container_isolation_args
     options = {'root': WORKSPACE, 'names': sorted(EXACT_LOCKFILES), 'pruned': list(PRUNED),
                'max_bytes': MAX_LOCKFILE_BYTES, 'max_files': MAX_LOCKFILES,
                'max_total': MAX_TOTAL_LOCKFILE_BYTES, 'inventory': INVENTORY}
     name = f'sandbox-advisories-{uuid.uuid4().hex}'
-    archive = Path(destination) / 'lockfiles.tar'
     try:
         with open(archive, 'wb') as out:
             subprocess.run(['docker', 'run', '--name', name, '--rm', '--init', '--network', 'none',
@@ -212,32 +216,84 @@ def extract_lockfiles(image, destination):
     finally:
         subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False, timeout=30)
+
+
+def is_inventory(member, relative):
+    return relative == INVENTORY and member.isfile() and member.size <= 1 << 20
+
+
+def is_safe_lockfile(member):
+    """A bounded regular file with a recognised lockfile name and a path that stays inside."""
+    parts = Path(member.name).parts
+    if not member.isfile() or member.size > MAX_LOCKFILE_BYTES:
+        return False
+    if Path(member.name).is_absolute() or '..' in parts:
+        return False
+    return lockfile_ecosystem(parts[-1] if parts else '') is not None
+
+
+class LockfileArchive:
+    """Unpacks a discovery archive, keeping lockfiles, the inventory, and rejected members."""
+
+    def __init__(self, root):
+        self.root = root
+        self.found = []
+        self.problems = []
+        self.inventory = None
+
+    def unpack(self, archive):
+        with tarfile.open(archive) as bundle:
+            for member in bundle.getmembers():
+                self.add(bundle, member)
+
+    def add(self, bundle, member):
+        relative = Path(member.name).as_posix().removeprefix('./')
+        if is_inventory(member, relative):
+            self.inventory = json.loads(bundle.extractfile(member).read())
+        elif is_safe_lockfile(member):
+            bundle.extract(member, self.root, filter='data')
+            self.found.append(relative)
+        else:
+            # Links, devices, oversized files and escaping paths are never extracted.
+            self.problems.append({'lockfile': relative, 'reason': 'rejected archive member'})
+
+
+def inventory_problems(inventory):
+    """Lockfiles the discovery script omitted and its traversal errors; all make a scan incomplete."""
+    if not isinstance(inventory, dict):
+        return [{'lockfile': None, 'reason': 'lockfile discovery did not complete'}]
+    omitted = [item for item in inventory.get('omitted', []) if isinstance(item, dict)]
+    errors = [{'lockfile': None, 'reason': f'traversal error: {error}'} for error in inventory.get('errors', [])]
+    return omitted + errors
+
+
+def extract_lockfiles(image, destination):
+    """Copy recognised lockfiles out of a prepared image, run without networking.
+
+    The returned problems list every recognised lockfile that was omitted and every
+    traversal error, each making the scan incomplete.
+    """
+    archive = Path(destination) / 'lockfiles.tar'
+    run_discovery(image, archive)
     if archive.stat().st_size > MAX_TOTAL_LOCKFILE_BYTES + (4 << 20):
         raise ValueError('Lockfile archive exceeds its size limit')
     root = Path(destination) / 'lockfiles'
     root.mkdir()
-    found, problems, inventory = [], [], None
-    with tarfile.open(archive) as bundle:
-        for member in bundle.getmembers():
-            parts = Path(member.name).parts
-            relative = Path(member.name).as_posix().removeprefix('./')
-            if relative == INVENTORY and member.isfile() and member.size <= 1 << 20:
-                inventory = json.loads(bundle.extractfile(member).read())
-                continue
-            if (not member.isfile() or lockfile_ecosystem(parts[-1] if parts else '') is None
-                    or member.size > MAX_LOCKFILE_BYTES or Path(member.name).is_absolute() or '..' in parts):
-                # Links, devices, oversized files and escaping paths are never extracted.
-                problems.append({'lockfile': relative, 'reason': 'rejected archive member'})
-                continue
-            bundle.extract(member, root, filter='data')
-            found.append(relative)
-    if not isinstance(inventory, dict):
-        problems.append({'lockfile': None, 'reason': 'lockfile discovery did not complete'})
-    else:
-        problems.extend(item for item in inventory.get('omitted', []) if isinstance(item, dict))
-        problems.extend({'lockfile': None, 'reason': f'traversal error: {error}'}
-                        for error in inventory.get('errors', []))
-    return root, sorted(found), problems
+    unpacked = LockfileArchive(root)
+    unpacked.unpack(archive)
+    return Lockfiles(root, sorted(unpacked.found), unpacked.problems + inventory_problems(unpacked.inventory))
+
+
+def package_vulnerabilities(entry):
+    """Records for one OSV-Scanner package entry, keyed by (id, package, version)."""
+    package = entry.get('package', {})
+    records = {}
+    for vulnerability in entry.get('vulnerabilities') or []:
+        key = (vulnerability.get('id'), package.get('name'), package.get('version'))
+        records[key] = {'id': key[0], 'package': key[1], 'version': key[2],
+                        'aliases': sorted(vulnerability.get('aliases') or []),
+                        'summary': (vulnerability.get('summary') or '')[:300]}
+    return records
 
 
 def parse_vulnerabilities(output):
@@ -245,12 +301,7 @@ def parse_vulnerabilities(output):
     found = {}
     for result in json.loads(output).get('results') or []:
         for entry in result.get('packages') or []:
-            package = entry.get('package', {})
-            for vulnerability in entry.get('vulnerabilities') or []:
-                key = (vulnerability.get('id'), package.get('name'), package.get('version'))
-                found[key] = {'id': key[0], 'package': key[1], 'version': key[2],
-                              'aliases': sorted(vulnerability.get('aliases') or []),
-                              'summary': (vulnerability.get('summary') or '')[:300]}
+            found.update(package_vulnerabilities(entry))
     return [found[key] for key in sorted(found, key=str)]
 
 
@@ -277,9 +328,15 @@ def scan_lockfile(root, relative, cache, runner=subprocess.run):
     return {'status': 'scanned', 'vulnerabilities': vulnerabilities}
 
 
+def is_finite_number(value):
+    """A finite int or float; a boolean is not a number here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
 def validate_max_age(max_age_days):
-    if (isinstance(max_age_days, bool) or not isinstance(max_age_days, (int, float))
-            or not math.isfinite(max_age_days) or max_age_days < 0):
+    if not is_finite_number(max_age_days) or max_age_days < 0:
         raise ValueError('Maximum snapshot age must be a finite, non-negative number of days')
 
 
@@ -292,49 +349,77 @@ def database_ages(metadata, now=None):
     return ages
 
 
-def build_report(root, lockfiles, directory, scan=scan_lockfile, max_age_days=DEFAULT_MAX_AGE_DAYS, now=None,
-                 discovery=()):
-    validate_max_age(max_age_days)
-    metadata, usable, problems = verify_snapshot(directory)
-    age = snapshot_age_days(metadata, now)
-    ages = database_ages(metadata, now)
+@dataclass(frozen=True)
+class ReportOptions:
+    """How build_report scans and judges staleness; checked when created.
+
+    scan(root, relative, snapshot_directory) scans one lockfile, and now (UTC) is the
+    report time, defaulting to the current time.
+    """
+    scan: object = scan_lockfile
+    max_age_days: float = DEFAULT_MAX_AGE_DAYS
+    now: datetime.datetime | None = None
+
+    def __post_init__(self):
+        validate_max_age(self.max_age_days)
+
+
+def stale_databases(lockfiles, usable, ages, max_age_days):
+    """Databases the lockfiles need that are older than max_age_days or of unknown age."""
     used = sorted({lockfile_ecosystem(Path(relative).name) for relative in lockfiles} & set(usable))
     # Unknown age (snapshots from before per-database times) is treated as stale.
-    stale_databases = [e for e in used if ages.get(e) is None or ages[e] > max_age_days]
-    checks = []
-    for relative in lockfiles:
+    return [e for e in used if ages.get(e) is None or ages[e] > max_age_days]
+
+
+def rounded_ages(ages):
+    return {ecosystem: None if age is None else round(age, 2) for ecosystem, age in ages.items()}
+
+
+def build_report(found, directory, options=None):
+    """Scan found lockfiles against the snapshot in directory; never clean without a database."""
+    options = options or ReportOptions()
+    metadata, usable, problems = verify_snapshot(directory)
+    ages = database_ages(metadata, options.now)
+    stale = stale_databases(found.files, usable, ages, options.max_age_days)
+
+    def check(relative):
         ecosystem = lockfile_ecosystem(Path(relative).name)
         if ecosystem in usable:
-            check = scan(root, relative, directory)
+            result = options.scan(found.root, relative, directory)
         else:
-            check = {'status': 'unavailable',
-                     'reason': problems.get(ecosystem) or f'snapshot has no {ecosystem} database'}
-        checks.append({'lockfile': relative, 'ecosystem': ecosystem, **check})
+            result = {'status': 'unavailable',
+                      'reason': problems.get(ecosystem) or f'snapshot has no {ecosystem} database'}
+        return {'lockfile': relative, 'ecosystem': ecosystem, **result}
+
     return {'snapshot': {'directory': str(directory), 'fetched_at': metadata['fetched_at'],
-                         'age_days': round(age, 2),
+                         'age_days': round(snapshot_age_days(metadata, options.now), 2),
                          # Compared unrounded above; rounded only for display.
-                         'database_age_days': {e: None if a is None else round(a, 2) for e, a in ages.items()},
-                         'stale': bool(stale_databases), 'stale_databases': stale_databases,
+                         'database_age_days': rounded_ages(ages),
+                         'stale': bool(stale), 'stale_databases': stale,
                          'databases': metadata['databases'], 'problems': problems},
-            'discovery': list(discovery),
-            'scanned_at': (now or utc_now()).isoformat(), 'checks': checks,
+            'discovery': list(found.problems),
+            'scanned_at': (options.now or utc_now()).isoformat(), 'checks': [check(r) for r in found.files],
             'note': 'Known-advisory matching only; this does not show the code is free of vulnerabilities.'}
+
+
+def is_incomplete(report):
+    """Any check unavailable, a stale snapshot, a discovery problem, or no lockfiles at all."""
+    checks = report['checks']
+    return (not checks or report['snapshot']['stale'] or bool(report.get('discovery'))
+            or any(check['status'] != 'scanned' for check in checks))
 
 
 def report_status(report):
     """0 clean, 1 known vulnerabilities, 2 any check unavailable, stale, incomplete, or no lockfiles."""
-    checks = report['checks']
-    if (any(check['status'] != 'scanned' for check in checks) or report['snapshot']['stale']
-            or report.get('discovery') or not checks):
+    if is_incomplete(report):
         return 2
-    return 1 if any(check['vulnerabilities'] for check in checks) else 0
+    return 1 if any(check['vulnerabilities'] for check in report['checks']) else 0
 
 
 def scan_image(image, directory, max_age_days=DEFAULT_MAX_AGE_DAYS):
-    validate_max_age(max_age_days)
+    options = ReportOptions(max_age_days=max_age_days)
     with tempfile.TemporaryDirectory(prefix='advisory-scan-') as temporary:
-        root, lockfiles, discovery = extract_lockfiles(image, temporary)
-        return build_report(root, lockfiles, directory, max_age_days=max_age_days, discovery=discovery)
+        return build_report(extract_lockfiles(image, temporary), directory, options)
 
 
 def summarize(report):
