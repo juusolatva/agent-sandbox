@@ -107,8 +107,9 @@ class AdvisoryTests(unittest.TestCase):
                                'package.json': None, 'notes.txt': None}.items():
             self.assertEqual(advisories.lockfile_ecosystem(name), expected, name)
 
-    def report(self, scan, lockfiles=('go.mod',), **options):
-        return advisories.build_report(self.directory, lockfiles, self.snapshot, scan=scan, **options)
+    def report(self, scan, lockfiles=('go.mod',), discovery=(), **options):
+        found = advisories.Lockfiles(self.directory, list(lockfiles), list(discovery))
+        return advisories.build_report(found, self.snapshot, advisories.ReportOptions(scan=scan, **options))
 
     def test_report_is_unavailable_never_clean_without_a_database(self):
         self.fetch('Go')
@@ -203,7 +204,8 @@ class AdvisoryTests(unittest.TestCase):
         for inventory in ({'omitted': [{'lockfile': 'big/go.mod', 'reason': 'larger than 5242880 bytes'}],
                            'errors': []},
                           {'omitted': [], 'errors': ['locked: Permission denied']},
-                          None):
+                          None, {'omitted': None, 'errors': None}, {'omitted': 'big/go.mod', 'errors': []},
+                          {'omitted': ['big/go.mod'], 'errors': []}, {'omitted': []}):
             with self.subTest(inventory=inventory):
                 shutil.rmtree(self.directory / 'lockfiles', ignore_errors=True)
                 (_, found, problems), _ = self.extract((('go.mod', b'module x\n'),), inventory)
@@ -327,7 +329,7 @@ class AdvisoryTests(unittest.TestCase):
         project = self.directory / 'project'
         project.mkdir()
         (project / 'go.mod').write_text('module x\n\ngo 1.26\n\nrequire golang.org/x/text v0.3.0\n')
-        report = advisories.build_report(project, ['go.mod'], self.snapshot)
+        report = advisories.build_report(advisories.Lockfiles(project, ['go.mod'], []), self.snapshot)
         (check,) = report['checks']
         self.assertEqual(check['status'], 'scanned', check)
         self.assertEqual([v['id'] for v in check['vulnerabilities']], ['GO-TEST-0001'])

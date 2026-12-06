@@ -32,44 +32,67 @@ def image_id(tag):
     return docker('image', 'inspect', tag, '--format', '{{.Id}}', capture=True)
 
 
+MANIFEST_FIELDS = {'name', 'source', 'profile', 'prepare', 'check', 'memory', 'cpus', 'pids', 'timeout',
+                   'prepare_timeout', 'verification'}
+# Numeric limits and their defaults; each must lie strictly between 0 and 100000.
+RESOURCE_DEFAULTS = (('cpus', 2), ('pids', 256), ('timeout', 600), ('prepare_timeout', DEFAULT_PREPARE_TIMEOUT))
+
+
 def validate_fields(config):
     """Validate a manifest's scalar fields, preparation commands, and resource limits."""
-    allowed = {'name', 'source', 'profile', 'prepare', 'check', 'memory', 'cpus', 'pids', 'timeout',
-               'prepare_timeout', 'verification'}
-    if not isinstance(config, dict) or set(config) - allowed:
+    if not isinstance(config, dict) or set(config) - MANIFEST_FIELDS:
         raise ValueError('Project manifest must be an object with documented fields')
-    for field in ('name', 'source', 'profile', 'check'):
-        if not isinstance(config.get(field), str) or not config[field].strip():
-            raise ValueError(f'{field} must be a nonempty string')
+    check_text_fields(config, ('name', 'source', 'profile', 'check'))
     if config['profile'] not in PROFILES:
         raise ValueError('Unknown language profile')
-    if not isinstance(config.get('prepare', []), list) or any(
-            not isinstance(c, str) or not c.strip() for c in config.get('prepare', [])):
+    if not is_command_list(config.get('prepare', [])):
         raise ValueError('prepare must be a list of nonempty shell commands')
     validate_resources(config)
 
 
+def check_text_fields(config, fields):
+    for field in fields:
+        if not campaign.is_text(config.get(field)):
+            raise ValueError(f'{field} must be a nonempty string')
+
+
+def is_command_list(value):
+    return isinstance(value, list) and all(map(campaign.is_text, value))
+
+
+def is_bounded_number(value):
+    """A number (not a boolean) strictly between 0 and 100000."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return 0 < value < 100000
+
+
+def is_memory_size(value):
+    return isinstance(value, str) and re.fullmatch(r'[1-9]\d{0,5}[bkmg]?', value.lower()) is not None
+
+
 def validate_resources(config):
     """Validate numeric limits and the Docker memory size."""
-    for field, default in (('cpus', 2), ('pids', 256), ('timeout', 600),
-                           ('prepare_timeout', DEFAULT_PREPARE_TIMEOUT)):
-        value = config.get(field, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 100000:
+    for field, default in RESOURCE_DEFAULTS:
+        if not is_bounded_number(config.get(field, default)):
             raise ValueError(f'{field} must be a positive bounded number')
     if not isinstance(config.get('pids', 256), int):
         raise ValueError('pids must be an integer')
-    memory = config.get('memory', '4g')
-    if not isinstance(memory, str) or not re.fullmatch(r'[1-9]\d{0,5}[bkmg]?', memory.lower()):
+    if not is_memory_size(config.get('memory', '4g')):
         raise ValueError('memory must be a Docker memory size such as "4g" or "512m"')
+
+
+def has_verification_fields(verification):
+    return isinstance(verification, dict) and set(verification) == {'source', 'command'}
 
 
 def validate_verification(base, verification):
     """Validate an optional protected-verification section relative to the manifest."""
     if verification is None:
         return
-    if not isinstance(verification, dict) or set(verification) != {'source', 'command'}:
+    if not has_verification_fields(verification):
         raise ValueError('verification requires source and command')
-    if any(not isinstance(v, str) or not v.strip() for v in verification.values()):
+    if not campaign.has_text(verification, 'source', 'command'):
         raise ValueError('verification fields must be nonempty strings')
     if not (base / verification['source']).resolve().is_dir():
         raise ValueError('Verification source directory does not exist')
@@ -163,18 +186,27 @@ def proxy_build_args(proxy=None):
     read them. An operator proxy must therefore be credential-free.
     """
     if proxy is not None:
-        from urllib.parse import urlsplit
-        parts = urlsplit(proxy)
-        if parts.scheme not in ('http', 'https') or not parts.hostname:
-            raise ValueError('--proxy must be an http(s) URL')
-        if parts.username is not None or parts.password is not None:
-            raise ValueError('--proxy must not contain credentials; project build steps can read it')
+        check_proxy(proxy)
     from execution import PROXY_KEYS
     args = []
     for key in PROXY_KEYS:
-        value = proxy if proxy and key.lower() in ('http_proxy', 'https_proxy') else ''
-        args.extend(['--build-arg', f'{key}={value}'])
+        args.extend(['--build-arg', f'{key}={proxy_value(key, proxy)}'])
     return args
+
+
+def check_proxy(proxy):
+    """Accept only a credential-free http(s) proxy URL."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(proxy)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ValueError('--proxy must be an http(s) URL')
+    if parts.username is not None or parts.password is not None:
+        raise ValueError('--proxy must not contain credentials; project build steps can read it')
+
+
+def proxy_value(key, proxy):
+    """The operator proxy for the HTTP(S) proxy keys; every other key is cleared."""
+    return proxy if proxy and key.lower() in ('http_proxy', 'https_proxy') else ''
 
 
 def build_options(ca=None, proxy=None):
@@ -423,31 +455,48 @@ def run_advisories_command(args):
     raise SystemExit(advisories.report_status(report))
 
 
+def run_campaign_create(args):
+    load_state(args.state)  # campaign.create adds its own verification requirements
+    campaign.create(args.directory, args.state, args.tasks)
+
+
+def run_campaign_status(args):
+    print(json.dumps(campaign.status(args.directory), indent=2))
+
+
+def run_campaign_review(args):
+    ref = campaign.ProposalRef(args.target, args.attempt, args.finding)
+    print(campaign.review(args.directory, ref, args.status))
+
+
+def run_campaign_replay(args):
+    load_state(Path(args.directory) / campaign.PREPARED_FILE)
+    reproducer = campaign.Reproducer(Path(args.reproducer).read_text(), args.timeout)
+    print(campaign.replay(args.directory, args.run, reproducer))
+
+
+def run_campaign_finding(args):
+    print(campaign.record_finding(args.directory, json.loads(Path(args.finding).read_text())))
+
+
+def run_campaign_resume(args):
+    load_state(Path(args.directory) / campaign.PREPARED_FILE)
+    limits = campaign.CampaignLimits(args.max_runs, args.timeout, args.steps, max_attempts=args.max_attempts,
+                                     budget=args.budget, stall_limit=args.stall_limit,
+                                     continue_on_failure=args.continue_on_failure)
+    settings = campaign.RunSettings(base_url=args.base_url, model=args.model, text_actions=args.text_actions,
+                                    command_timeout=args.command_timeout)
+    reason = campaign.resume(args.directory, limits, settings)
+    print(f'Campaign stopped: {reason}')
+    raise SystemExit(0 if reason == 'all_completed' else 1)
+
+
+CAMPAIGN_COMMANDS = {'create': run_campaign_create, 'status': run_campaign_status, 'review': run_campaign_review,
+                     'replay': run_campaign_replay, 'finding': run_campaign_finding, 'resume': run_campaign_resume}
+
+
 def run_campaign_command(args):
-    if args.campaign_command == 'create':
-        load_state(args.state)  # campaign.create adds its own verification requirements
-        campaign.create(args.directory, args.state, args.tasks)
-    elif args.campaign_command == 'status':
-        print(json.dumps(campaign.status(args.directory), indent=2))
-    elif args.campaign_command == 'review':
-        ref = campaign.ProposalRef(args.target, args.attempt, args.finding)
-        print(campaign.review(args.directory, ref, args.status))
-    elif args.campaign_command == 'replay':
-        load_state(Path(args.directory) / campaign.PREPARED_FILE)
-        reproducer = campaign.Reproducer(Path(args.reproducer).read_text(), args.timeout)
-        print(campaign.replay(args.directory, args.run, reproducer))
-    elif args.campaign_command == 'finding':
-        print(campaign.record_finding(args.directory, json.loads(Path(args.finding).read_text())))
-    else:
-        load_state(Path(args.directory) / campaign.PREPARED_FILE)
-        limits = campaign.CampaignLimits(args.max_runs, args.timeout, args.steps, max_attempts=args.max_attempts,
-                                         budget=args.budget, stall_limit=args.stall_limit,
-                                         continue_on_failure=args.continue_on_failure)
-        settings = campaign.RunSettings(base_url=args.base_url, model=args.model, text_actions=args.text_actions,
-                                        command_timeout=args.command_timeout)
-        reason = campaign.resume(args.directory, limits, settings)
-        print(f'Campaign stopped: {reason}')
-        raise SystemExit(0 if reason == 'all_completed' else 1)
+    CAMPAIGN_COMMANDS[args.campaign_command](args)
 
 
 def run_verify_command(args):
@@ -473,21 +522,19 @@ def run_controller_command(args):
     raise SystemExit(outcome)
 
 
+COMMANDS = {
+    'campaign': run_campaign_command,
+    'advisories': run_advisories_command,
+    'build': lambda args: build(args.profile, args.ca, args.proxy),
+    'prepare': lambda args: prepare(args.manifest, args.state, args.ca, args.proxy),
+    'verify': run_verify_command,
+    'check': lambda args: check_image(load_state(args.state)),
+    'run': run_controller_command,
+}
+
+
 def run_command(args):
-    if args.command == 'campaign':
-        run_campaign_command(args)
-    elif args.command == 'advisories':
-        run_advisories_command(args)
-    elif args.command == 'build':
-        build(args.profile, args.ca, args.proxy)
-    elif args.command == 'prepare':
-        prepare(args.manifest, args.state, args.ca, args.proxy)
-    elif args.command == 'verify':
-        run_verify_command(args)
-    elif args.command == 'check':
-        check_image(load_state(args.state))
-    else:
-        run_controller_command(args)
+    COMMANDS[args.command](args)
 
 
 if __name__ == '__main__':

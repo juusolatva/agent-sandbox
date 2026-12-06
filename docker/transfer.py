@@ -20,12 +20,36 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
+def is_canonical(name, path):
+    """A nonempty relative path that is already in normal form (no '//', './', trailing '/')."""
+    return bool(name) and not path.is_absolute() and str(path) == name
+
+
+def is_safe_part(part):
+    return part not in {'', '.', '..'} and not skipped(part)
+
+
 def valid_path(name):
     path = PurePosixPath(name)
-    if not name or path.is_absolute() or str(path) != name or any(
-            p in {'', '.', '..'} or p in SKIP or p.startswith('.env') for p in path.parts):
+    if not is_canonical(name, path) or not all(map(is_safe_part, path.parts)):
         raise ValueError('Invalid bundle path')
     return path
+
+
+def is_file_record(entry):
+    """An object holding exactly a boolean executable flag and base64 data text."""
+    if not isinstance(entry, dict) or set(entry) != {'data', 'executable'}:
+        return False
+    return isinstance(entry['executable'], bool) and isinstance(entry['data'], str)
+
+
+def record_size(entry, remaining):
+    """Decoded size of one file record, rejecting oversized data before decoding it."""
+    if not is_file_record(entry):
+        raise ValueError('Invalid file record')
+    if len(entry['data']) > (remaining + 2) // 3 * 4:
+        raise ValueError('Bundle exceeds size limit')
+    return len(base64.b64decode(entry['data'], validate=True))
 
 
 def validate(bundle):
@@ -34,15 +58,7 @@ def validate(bundle):
     total = 0
     for name, entry in bundle.items():
         valid_path(name)
-        if not isinstance(entry, dict) or set(entry) != {'data', 'executable'}:
-            raise ValueError('Invalid file record')
-        if not isinstance(entry['executable'], bool) or not isinstance(entry['data'], str):
-            raise ValueError('Invalid file record')
-        # Reject an oversized field before allocating its decoded form.
-        if len(entry['data']) > (LIMIT - total + 2) // 3 * 4:
-            raise ValueError('Bundle exceeds size limit')
-        content = base64.b64decode(entry['data'], validate=True)
-        total += len(content)
+        total += record_size(entry, LIMIT - total)
         if total > LIMIT:
             raise ValueError('Bundle exceeds size limit')
     return bundle
@@ -90,23 +106,30 @@ def _checked(operation, description, *args, **kwargs):
 def _walk(directory_fd, prefix):
     names = sorted(_checked(os.listdir, f'Cannot read directory {prefix.as_posix() or "."}', directory_fd))
     for name in names:
-        if skipped(name):
-            continue
-        relative = prefix / name
-        mode = _checked(os.stat, f'Cannot stat {relative}', name, dir_fd=directory_fd,
-                        follow_symlinks=False).st_mode
-        if stat.S_ISDIR(mode):
-            child = _checked(os.open, f'Cannot open directory {relative}', name, DIRECTORY_FLAGS,
-                             dir_fd=directory_fd)
-            try:
-                yield relative, None
-                yield from _walk(child, relative)
-            finally:
-                os.close(child)
-        elif stat.S_ISREG(mode):
-            yield from _open_regular(directory_fd, name, relative)
-        else:
-            raise ValueError(f'Only regular files and directories are supported: {relative}')
+        if not skipped(name):
+            yield from _visit(directory_fd, name, prefix / name)
+
+
+def _visit(directory_fd, name, relative):
+    """Yield one entry (and a directory's contents), classified without following links."""
+    mode = _checked(os.stat, f'Cannot stat {relative}', name, dir_fd=directory_fd,
+                    follow_symlinks=False).st_mode
+    if stat.S_ISDIR(mode):
+        yield from _walk_directory(directory_fd, name, relative)
+    elif stat.S_ISREG(mode):
+        yield from _open_regular(directory_fd, name, relative)
+    else:
+        raise ValueError(f'Only regular files and directories are supported: {relative}')
+
+
+def _walk_directory(directory_fd, name, relative):
+    child = _checked(os.open, f'Cannot open directory {relative}', name, DIRECTORY_FLAGS,
+                     dir_fd=directory_fd)
+    try:
+        yield relative, None
+        yield from _walk(child, relative)
+    finally:
+        os.close(child)
 
 
 def _open_regular(directory_fd, name, relative):
@@ -125,14 +148,19 @@ def read_regular(fd, info, budget):
     """Read an opened regular file within budget bytes, rejecting concurrent changes."""
     if info.st_size > budget:
         raise ValueError('Source export exceeds limit')
+    # One byte more than the recorded size shows that the file grew.
+    content = _read_up_to(fd, info.st_size + 1)
+    if len(content) != info.st_size:
+        raise ValueError('File changed during export')
+    return content
+
+
+def _read_up_to(fd, limit):
+    """Read until EOF or until limit bytes have been read."""
     chunks, size = [], 0
-    while chunk := os.read(fd, min(1 << 20, info.st_size + 1 - size) or 1):
+    while size < limit and (chunk := os.read(fd, min(1 << 20, limit - size))):
         chunks.append(chunk)
         size += len(chunk)
-        if size > info.st_size:
-            break
-    if size != info.st_size:
-        raise ValueError('File changed during export')
     return b''.join(chunks)
 
 
@@ -152,18 +180,28 @@ def export(root=ROOT):
     return validate(bundle)
 
 
-def restore(bundle, root=ROOT):
-    validate(bundle)
-    # The destination is a fresh prepared image volume, never a host checkout.
+def inner_parents(root, names):
+    """Directories strictly inside root that contain any of names."""
+    return {parent for name in names for parent in (root / name).parents
+            if parent.is_relative_to(root) and parent != root}
+
+
+def clear(root):
+    """Remove every exportable file, then each directory that is left empty, deepest first."""
     original = export(root)
     for name in original:
         (root / name).unlink()
-    parents = {parent for name in original for parent in (root / name).parents if parent.is_relative_to(root) and parent != root}
-    for path in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+    for path in sorted(inner_parents(root, original), key=lambda p: len(p.parts), reverse=True):
         try:
             path.rmdir()
         except OSError:
             pass
+
+
+def restore(bundle, root=ROOT):
+    validate(bundle)
+    # The destination is a fresh prepared image volume, never a host checkout.
+    clear(root)
     for name, entry in bundle.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
