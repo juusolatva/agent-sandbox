@@ -44,14 +44,60 @@ class RepetitionGuard:
 PROPOSAL_FIELDS = ('title', 'location', 'root_cause', 'hypothesis', 'conditions', 'reproducer')
 
 
+def is_text(value):
+    """True for a string that is not blank."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def is_bounded_text(value):
+    """A nonblank string of at most 8000 characters."""
+    return is_text(value) and len(value) <= 8000
+
+
+def has_bounded_fields(finding):
+    return isinstance(finding, dict) and all(is_bounded_text(finding.get(k)) for k in PROPOSAL_FIELDS)
+
+
 def proposal(finding, evidence):
     """Convert one untrusted reported finding into a suspected, controller-evidenced proposal."""
-    if not isinstance(finding, dict) or any(not isinstance(finding.get(k), str) or
-            not finding[k].strip() or len(finding[k]) > 8000 for k in PROPOSAL_FIELDS):
+    if not has_bounded_fields(finding):
         raise ValueError('Finding requires bounded nonempty descriptive fields')
     identity = [finding['location'].strip(), finding['root_cause'].strip()]
     return dict({k: finding[k] for k in PROPOSAL_FIELDS}, status='suspected',
                 id=hashlib.sha256(json.dumps(identity).encode()).hexdigest(), evidence=[evidence])
+
+
+def encoded_report(entry):
+    """The report entry's base64 text, rejected before decoding when it is malformed or too large."""
+    data = entry.get('data') if isinstance(entry, dict) else None
+    if not isinstance(data, str) or len(data) > REPORT_LIMIT * 2:
+        raise ValueError('Investigation report exceeds its size limit or has an invalid entry')
+    return data
+
+
+def decode_report(entry):
+    """Decode the report's snapshot entry, bounding its size before and after base64 decoding."""
+    raw = base64.b64decode(encoded_report(entry), validate=True)
+    if len(raw) > REPORT_LIMIT:
+        raise ValueError('Investigation report exceeds its size limit')
+    return json.loads(raw)
+
+
+def check_report(report):
+    """Require a summary, a known disposition, and findings that agree with it."""
+    if not isinstance(report, dict) or not is_text(report.get('summary')):
+        raise ValueError('Report requires a summary')
+    if report.get('disposition') not in ('finding', 'no_finding', 'blocked'):
+        raise ValueError('Report requires a valid disposition')
+    check_findings(report)
+
+
+def check_findings(report):
+    findings = report.get('findings')
+    if not isinstance(findings, list) or len(findings) > 100:
+        raise ValueError('Report requires at most 100 findings')
+    if bool(findings) != (report['disposition'] == 'finding'):
+        raise ValueError('Report disposition conflicts with its findings')
 
 
 def import_report(bundle, evidence):
@@ -61,21 +107,8 @@ def import_report(bundle, evidence):
     entry = bundle.get(REPORT_NAME)
     if entry is None:
         return {'status': 'missing', 'findings': []}
-    if not isinstance(entry, dict) or not isinstance(entry.get('data'), str) or len(entry['data']) > REPORT_LIMIT * 2:
-        raise ValueError('Investigation report exceeds its size limit or has an invalid entry')
-    raw = base64.b64decode(entry['data'], validate=True)
-    if len(raw) > REPORT_LIMIT:
-        raise ValueError('Investigation report exceeds its size limit')
-    report = json.loads(raw)
-    if not isinstance(report, dict) or not isinstance(report.get('summary'), str) or not report['summary'].strip():
-        raise ValueError('Report requires a summary')
-    if report.get('disposition') not in ('finding', 'no_finding', 'blocked'):
-        raise ValueError('Report requires a valid disposition')
-    findings = report.get('findings')
-    if not isinstance(findings, list) or len(findings) > 100:
-        raise ValueError('Report requires at most 100 findings')
-    if bool(findings) != (report['disposition'] == 'finding'):
-        raise ValueError('Report disposition conflicts with its findings')
-    proposals = [proposal(finding, evidence) for finding in findings]
+    report = decode_report(entry)
+    check_report(report)
+    proposals = [proposal(finding, evidence) for finding in report['findings']]
     return {'status': 'imported', 'summary': report['summary'], 'claimed_disposition': report['disposition'],
             'findings': proposals}
