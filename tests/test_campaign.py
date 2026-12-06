@@ -111,6 +111,11 @@ class CampaignTests(unittest.TestCase):
                     resume(directory, 1, 1, 1, runner=unused, **kwargs)
             with self.assertRaises(ValueError):
                 resume(directory, 1.0, 1, 1, runner=unused)
+            for kwargs in ({'budget': '90'}, {'budget': None, 'run_timeout': None}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    campaign.CampaignLimits(**dict({'max_runs': 1, 'run_timeout': 1, 'steps': 1}, **kwargs))
+            with self.assertRaises(ValueError):
+                campaign.Reproducer('true', '15')
 
     def test_command_timeout_is_forwarded_to_runs(self):
         with tempfile.TemporaryDirectory() as tmp:

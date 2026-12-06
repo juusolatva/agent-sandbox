@@ -309,7 +309,9 @@ def next_target(campaign, max_attempts):
 
 def is_positive_number(value):
     """True for a finite number above zero; a JSON boolean is not a number here."""
-    return not isinstance(value, bool) and math.isfinite(value) and value > 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value > 0
 
 
 @dataclass(frozen=True)
@@ -328,12 +330,19 @@ class CampaignLimits:
     continue_on_failure: bool = False
 
     def __post_init__(self):
+        self.check_counts()
+        self.check_positive()
+
+    def check_counts(self):
         if any(type(v) is not int for v in (self.max_runs, self.steps, self.max_attempts, self.stall_limit)):
             raise ValueError('Run, step, attempt, and stall limits must be integers')
         if self.stall_limit < 2:
             raise ValueError('Stall limit must be at least 2: it compares candidates across attempts')
-        if not all(map(is_positive_number, (self.max_runs, self.run_timeout, self.steps,
-                                            self.max_attempts, self.seconds))):
+
+    def check_positive(self):
+        base = (self.max_runs, self.run_timeout, self.steps, self.max_attempts)
+        # seconds is checked last: its default multiplies by run_timeout.
+        if not all(map(is_positive_number, base)) or not is_positive_number(self.seconds):
             raise ValueError('Campaign limits must be finite and positive')
 
     @property
