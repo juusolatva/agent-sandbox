@@ -158,7 +158,11 @@ class TransferTests(unittest.TestCase):
         worker = execution.Worker({'image': 'sha256:fixture', 'config': {}})
 
         def fake(args, timeout, payload, capture):
-            capture.errors.extend(b'WARNING: swap limit not supported')
+            # Docker writes this warning to stderr; merged into stdout it would corrupt the bundle.
+            warning = b'WARNING: swap limit not supported\n'
+            if not capture.separate_errors:
+                return 0, warning.decode() + json.dumps(bundle())
+            capture.errors.extend(warning)
             return 0, json.dumps(bundle())
         with patch.object(execution, 'bounded_process', side_effect=fake), \
              patch.object(execution.subprocess, 'run'):

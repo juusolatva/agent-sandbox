@@ -90,11 +90,12 @@ def drain(process, collector, deadline):
 
 def read_round(selector, process, deadline):
     """Pass ready output to the collector once; False if the deadline has already passed."""
-    if time.monotonic() >= deadline:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         return False
     if exited(process):
         kill_group(process)  # leftover children must not keep the pipes open
-    for key, _ in selector.select(min(deadline - time.monotonic(), 1)):
+    for key, _ in selector.select(min(remaining, 1)):
         chunk = os.read(key.fd, 65536)
         if chunk:
             key.data(chunk)
