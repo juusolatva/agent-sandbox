@@ -257,10 +257,15 @@ class TransferTests(unittest.TestCase):
 
     def test_connection_defaults_to_loopback_and_closes_on_failure(self):
         from unittest.mock import Mock
-        client_ok = Mock()
+        client_ok, transport = Mock(), Mock()
+        http_client = patch.object(controller.inference, 'http_client', return_value=transport)
+        http_client.start()
+        self.addCleanup(http_client.stop)
         with patch.object(controller.agent, 'OpenAI', return_value=client_ok) as sdk:
             client, model, url = controller.connect(model='example/model')
         self.assertIs(client, client_ok)
+        self.assertIs(sdk.call_args.kwargs['http_client'], transport)
+        self.assertEqual(sdk.call_args.kwargs['default_headers'], {'Accept-Encoding': 'identity'})
         self.assertEqual(model, 'example/model')
         self.assertEqual(url, 'http://127.0.0.1:1234/v1')
         self.assertEqual(sdk.call_args.kwargs['base_url'], 'http://127.0.0.1:1234/v1')
