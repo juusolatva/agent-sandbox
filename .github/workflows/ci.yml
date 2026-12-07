@@ -39,9 +39,9 @@ jobs:
           SANDBOX_REQUIRE_OSV_SCANNER: '1'
           SANDBOX_REQUIRE_CONTROLLER_DEPS: '1'
   compose:
-    # Legacy Compose is otherwise untested in CI: validate both files and build its image.
+    # Legacy Compose: validate both files, build its images, and probe its isolation.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -59,6 +59,12 @@ jobs:
           docker run --rm --network none --entrypoint /opt/sandbox/venv/bin/python \
             agent-sandbox/compose-check -c "import openai, sys; sys.path.insert(0, '/opt/sandbox'); import agent; assert agent.OpenAI is not None"
           ! docker run --rm --network none --entrypoint python3 agent-sandbox/compose-check -c "import openai"
+      - name: Legacy Compose isolation (network probes, gateway round trip, read-only prepared override)
+        run: |
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          python3 -m unittest tests.test_compose_network -v
+        env:
+          SANDBOX_COMPOSE_TESTS: '1'
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30

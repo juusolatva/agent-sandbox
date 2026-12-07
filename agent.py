@@ -46,7 +46,7 @@ def env_number(name: str, default, cast=int, minimum=0):
     return value
 
 
-BASE_URL = os.environ.get("OPENAI_BASE_URL", "http://llm-proxy:1234/v1")
+BASE_URL = os.environ.get("OPENAI_BASE_URL", "http://llm-gateway:1234/v1")
 API_KEY = os.environ.get("OPENAI_API_KEY", "local")
 MODEL_ENV = os.environ.get("LLM_MODEL", "").strip()
 MAX_ITERATIONS = env_number("MAX_ITERATIONS", 20)  # 0 = infinite steps

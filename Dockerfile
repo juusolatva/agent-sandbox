@@ -79,6 +79,14 @@ RUN --mount=type=secret,id=proxy_ca \
     pip install --no-cache-dir --only-binary :all: hypothesis==6.170.1 ruff==0.17.1
 USER agent
 
+# Legacy Compose inference gateway: the base Python image and one stdlib script, no shell
+# tools added, run as nobody. The sandbox reaches the inference server only through it.
+FROM ${PYTHON_IMAGE} AS gateway
+# Into an existing directory: --chmod would also apply to a directory COPY creates.
+COPY --chmod=444 docker/gateway.py /opt/gateway.py
+USER 65534:65534
+ENTRYPOINT ["python3", "-I", "/opt/gateway.py"]
+
 # Preserve docker compose build's default target.
 FROM base AS sandbox
 COPY --chmod=444 agent.py /opt/sandbox/agent.py

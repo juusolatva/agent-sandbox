@@ -31,6 +31,10 @@ server (such as LM Studio, Ollama, llama.cpp, or vLLM). It supports C/C++
   and offline `osv-scanner` lockfile scans.
 - `docker/images.json` & `docker/transfer.py`: Language profile definitions and
   bounded regular-file export/restore helper executed with `python3 -I`.
+- `docker/gateway.py`: Legacy Compose `llm-gateway` (Dockerfile target `gateway`),
+  a stdlib allowlisting HTTP gateway between the sandbox and the inference server.
+- `docker/network_probe.py`: Isolation probe run inside sandbox containers by
+  `tests/test_compose_network.py` (Compose) and `DockerBoundaryTests` (workers).
 - `examples/`: Smoke manifests, fixtures, and protected verification examples
   for all six language profiles.
 - `SECURITY.md`: Threat model and security invariants.
@@ -73,6 +77,13 @@ python3 sandbox.py prepare examples/python313.json --state artifacts/python313.j
 SANDBOX_DOCKER_TESTS=1 SANDBOX_TEST_PROFILE=python313 python3 -m unittest discover -s tests -v
 ```
 
+Run the legacy Compose isolation tests (builds images; starts the gateway, a fake
+inference server, and probe containers; needs Docker Engine 28+):
+
+```bash
+SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
+```
+
 Validate Docker Compose configurations (pass dummy values if `.env` is absent):
 
 ```bash
@@ -102,8 +113,11 @@ and only stop when it passes.
   sets `SANDBOX_REQUIRE_OSV_SCANNER=1`, so the real offline scanner test fails
   instead of skipping. It also installs the hashed `requirements-controller.txt`
   and sets `SANDBOX_REQUIRE_CONTROLLER_DEPS=1`, so the bounded-transport tests
-  run the pinned SDK against slow, oversized, and compressed loopback servers. The `compose` job validates both Compose files and builds
-  the Compose `sandbox` image.
+  run the pinned SDK against slow, oversized, and compressed loopback servers. The
+  `compose` job validates both Compose files, builds the Compose images, and runs
+  `tests/test_compose_network.py` with `SANDBOX_COMPOSE_TESTS=1` (network probes in
+  the sandbox, an agent round trip through `llm-gateway`, and the read-only prepared
+  override). GitHub's Ubuntu runners must provide Docker Engine 28 or later.
 - `DockerBoundaryTests` use the `python313` fixture and skip under any other
   `SANDBOX_TEST_PROFILE`; the isolation they test is the same for every profile.
 - SonarQube path-traversal findings on operator-supplied host CLI paths
@@ -116,44 +130,38 @@ and only stop when it passes.
   command argument injection) comes from the operator's protected verification
   command, and the Node harness's absolute `require` of the workspace module
   (S6859) is deliberate; both were triaged as false positives.
+- The hardcoded public, LAN and Docker-bridge addresses in `docker/network_probe.py`
+  (S1313) are the probe's targets: it connects to them to prove the sandbox cannot
+  reach them. They were triaged as false positives.
 
 ## Open / Unimplemented Roadmap
 
 The items below are proposed future work and are **not** implemented yet:
 
-1. **Restricted HTTP inference gateway & network isolation probes:**
-   Replace the raw `socat` TCP proxy in `docker-compose.yml` with an HTTP
-   gateway enforcing allowlisted inference endpoints, model choices, request
-   size limits, and concurrency caps. Add automated network probes verifying
-   isolation from the host gateway, LAN/internet routes, DNS, IPv6, and sibling
-   containers, and tighten legacy Compose parity (`docker-compose.prepared.yml`
-   currently uses `read_only: false`). The host controller's own transport is
-   already bounded (`inference.py`); the gateway would bring the same limits to
-   legacy Compose.
-2. **Model-persisted investigation summaries & exact tokenization:**
+1. **Model-persisted investigation summaries & exact tokenization:**
    Persist the condensed history record to run artifacts and evaluate
    model-written or structured investigation state outside the sliding window.
    Replace the approximate character-per-token budget (`MAX_CONTEXT_TOKENS`)
    with tokenizer-aware accounting that includes tool schemas.
-3. **Real-project evaluation of condensed history:**
+2. **Real-project evaluation of condensed history:**
    Benchmark `MAX_SUMMARY_CHARS=3000` vs `MAX_SUMMARY_CHARS=0` in controlled A/B
    runs on 5k–30k LOC projects with known historical bugs, measuring command
    repeat ratio, distinct commands, accepted completions, and blind evidence
    quality.
-4. **Additional offline vulnerability & fuzzing tools:**
+3. **Additional offline vulnerability & fuzzing tools:**
    Integrate `govulncheck`, `cargo-audit`, and `pip-audit` using mirrored local
    vulnerability databases (for reachability/audit semantics beyond OSV
    lockfile matching). Add `cargo-fuzz` via a separate pinned nightly Rust image
    and offline Python/Node fuzzing profiles.
-5. **Storage quotas & artifact retention controls:**
+4. **Storage quotas & artifact retention controls:**
    Enforce per-volume and aggregate disk quotas/cleanup policies for Docker
    volumes and `artifacts/` directories.
-6. **Optional campaign extensions:**
+5. **Optional campaign extensions:**
    Add automatic reproducer input minimization, deterministic scanner-generated
    investigation targets, semantic finding deduplication (beyond exact
    location/root-cause matching), and optional candidate carryover across
    attempts.
-7. **Controller-mediated external capabilities (workers stay `--network none`):**
+6. **Controller-mediated external capabilities (workers stay `--network none`):**
    - Optional opt-in controller-side `web_search` tool (e.g. via a configured
      search instance) with query/turn caps, full event logging, stall-guard
      accounting, and untrusted-output framing; any future page fetcher would
