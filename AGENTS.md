@@ -130,6 +130,9 @@ and only stop when it passes.
   command argument injection) comes from the operator's protected verification
   command, and the Node harness's absolute `require` of the workspace module
   (S6859) is deliberate; both were triaged as false positives.
+- The hardcoded public, LAN and Docker-bridge addresses in `docker/network_probe.py`
+  (S1313) are the probe's targets: it connects to them to prove the sandbox cannot
+  reach them. They were triaged as false positives.
 
 ## Open / Unimplemented Roadmap
 
