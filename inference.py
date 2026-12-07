@@ -163,7 +163,8 @@ def unsupported():
     """Why the installed SDK cannot carry the bounded transport, or None when it can."""
     if DefaultHttpxClient is None:
         return INSTALL
-    found = {'openai': openai.__version__, 'httpx': httpx.__version__, 'httpcore': httpcore.__version__}
+    found = {name: str(getattr(module, '__version__', 'unknown'))
+             for name, module in (('openai', openai), ('httpx', httpx), ('httpcore', httpcore))}
     wrong = [f'{name} {found[name]}' for name, prefix in SUPPORTED.items() if not found[name].startswith(prefix)]
     if wrong:
         return f"Unsupported {', '.join(wrong)} for the bounded inference transport. {INSTALL}"
@@ -178,12 +179,23 @@ def http_client():
     return DefaultHttpxClient(transport=BoundedTransport(), follow_redirects=False)
 
 
+def causes(exc):
+    """The exceptions exc was raised from, ending before one repeats if the chain loops."""
+    seen, cause = {id(exc)}, exc.__cause__
+    while cause is not None:
+        if id(cause) in seen:
+            return
+        seen.add(id(cause))
+        yield cause
+        cause = cause.__cause__
+
+
 def describe(exc):
     """Exception text that keeps the transport's reason the SDK wraps as a connection error."""
     text = f'{type(exc).__name__}: {exc}'
-    cause = exc.__cause__
-    while cause is not None and cause.__cause__ is not None:
-        cause = cause.__cause__
-    if cause is not None:
-        text += f' ({type(cause).__name__}: {cause})'
+    root = exc
+    for root in causes(exc):
+        pass
+    if root is not exc:
+        text += f' ({type(root).__name__}: {root})'
     return text

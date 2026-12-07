@@ -44,6 +44,12 @@ class BudgetTests(unittest.TestCase):
         with inference.bounded(1) as budget:
             self.assertEqual(budget.limit, inference.MAX_RESPONSE_BYTES)
 
+    def test_describe_stops_at_a_cause_cycle(self):
+        first, second = ValueError('first'), OSError('second')
+        first.__cause__, second.__cause__ = second, first
+        self.assertEqual(inference.describe(first), 'ValueError: first (OSError: second)')
+        self.assertEqual(inference.describe(second), 'OSError: second (ValueError: first)')
+
     def test_describe_keeps_the_wrapped_root_cause(self):
         try:
             try:
@@ -307,8 +313,9 @@ class BoundedTransportTests(SupportedSdkTestCase):
     def test_redirects_are_not_followed(self):
         client = self.connected(self.serve('ok'))
         redirect = self.serve('redirect', discovery=True)
+        redirected = client.with_options(base_url=redirect.url)
         with inference.bounded(5), self.assertRaises(Exception) as caught:
-            client.with_options(base_url=redirect.url).models.list()
+            redirected.models.list()
         self.assertEqual(type(caught.exception).__name__, 'APIStatusError')
         self.assertEqual(len(redirect.requests), 1)
 
