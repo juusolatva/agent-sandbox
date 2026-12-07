@@ -193,9 +193,8 @@ def causes(exc):
 def describe(exc):
     """Exception text that keeps the transport's reason the SDK wraps as a connection error."""
     text = f'{type(exc).__name__}: {exc}'
-    root = exc
-    for root in causes(exc):
-        pass
-    if root is not exc:
+    chain = list(causes(exc))
+    if chain:
+        root = chain[-1]
         text += f' ({type(root).__name__}: {root})'
     return text
