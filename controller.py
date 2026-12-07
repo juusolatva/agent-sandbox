@@ -13,13 +13,14 @@ import time
 import uuid
 
 import agent
+import inference
 from investigation import RepetitionGuard, Stalled
 from execution import Capture, Worker, transfer, verify
 
 MAX_RESPONSE_TOKENS = 4096
 # Host code whose bytes decide how a run behaves; recorded as result.json's runtime_hash.
-RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'investigation.py', 'campaign.py',
-                 'sandbox.py', 'docker/transfer.py')
+RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'inference.py', 'investigation.py',
+                 'campaign.py', 'sandbox.py', 'docker/transfer.py')
 
 
 def connect(base_url=None, model=None, timeout=120):
@@ -28,10 +29,13 @@ def connect(base_url=None, model=None, timeout=120):
     if not model:
         raise ValueError('Choose a model explicitly with --model or LLM_MODEL')
     url = base_url or 'http://127.0.0.1:1234/v1'
+    # Identity encoding keeps the decoded body within the transport's received-byte cap.
     client = agent.OpenAI(base_url=url, api_key=os.environ.get('OPENAI_API_KEY', 'local'),
-                          timeout=timeout, max_retries=0)
+                          timeout=timeout, max_retries=0, http_client=inference.http_client(),
+                          default_headers={'Accept-Encoding': 'identity'})
     try:
-        client.models.list(timeout=min(timeout, 5))
+        with inference.bounded(min(timeout, 5)):
+            client.models.list(timeout=min(timeout, 5))
         return client, model, url
     except Exception as exc:
         client.close()
@@ -100,14 +104,17 @@ class DeadlineClient:
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError('Run deadline exceeded')
-            request_client = self.client.with_options(timeout=min(agent.LLM_TIMEOUT, remaining))
-            response = request_client.chat.completions.create(max_tokens=MAX_RESPONSE_TOKENS, **kwargs)
+            request_timeout = min(agent.LLM_TIMEOUT, remaining)
+            request_client = self.client.with_options(timeout=request_timeout)
+            # The SDK timeout bounds each socket wait; the budget bounds the whole request.
+            with inference.bounded(request_timeout):
+                response = request_client.chat.completions.create(max_tokens=MAX_RESPONSE_TOKENS, **kwargs)
             agent.first_message(response)
             self.last_error = None  # a fallback that succeeds supersedes the native-tool error
             return response
         except Exception as exc:
             # agent.call_llm_resilient reports failures as None; keep the cause for result.json.
-            self.last_error = f'{type(exc).__name__}: {exc}'[:4000]
+            self.last_error = inference.describe(exc)[:4000]
             raise
 
 
@@ -250,6 +257,7 @@ def initial_result(record, request, command_timeout):
     """result.json as it stands before the run starts: settings that decide its behavior."""
     return {'runtime_hash': runtime_hash(), 'command_timeout': command_timeout,
             'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': MAX_RESPONSE_TOKENS,
+            'max_response_bytes': inference.MAX_RESPONSE_BYTES,
             'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
             'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False,
             'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],

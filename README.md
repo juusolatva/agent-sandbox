@@ -475,7 +475,8 @@ discarded on exit, combine `docker-compose.yml` with
 | `MAX_CONTEXT_TOKENS` | `12000` | Estimated prompt-token budget (`0` disables) |
 | `MAX_SUMMARY_CHARS` | `3000` | Condensed record cap for trimmed steps (`0` disables) |
 | `COMMAND_TIMEOUT` | `30` | Legacy Compose timeout in seconds per shell command (`agent.py`); `sandbox.py run` uses the manifest `timeout` or `--command-timeout` |
-| `LLM_TIMEOUT` | `120` | Timeout in seconds per inference API call |
+| `LLM_TIMEOUT` | `120` | Timeout in seconds per inference API call. The host controller enforces it as a wall-clock limit across the whole request, capped by the remaining run deadline (model discovery: at most 5 seconds) |
+| `LLM_MAX_RESPONSE_BYTES` | `8388608` | Host controller only: bytes, headers included, that one inference response may send before the request fails (minimum `1024`). The controller asks for uncompressed responses and refuses compressed ones, does not follow redirects, and ignores `HTTP(S)_PROXY` |
 | `VERIFY_CMD` | *(empty)* | Legacy Compose bash check required before completion |
 | `CONTINUOUS` | `0` | Set to `1` to repeat completed cycles (`agent.py`) |
 | `WORKSPACE` | `/home/agent/workspace` | Working directory override when running `agent.py` directly |

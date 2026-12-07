@@ -13,6 +13,12 @@ server (such as LM Studio, Ollama, llama.cpp, or vLLM). It supports C/C++
   `campaign`, `advisories`), manifest validation, and source snapshotting.
 - `controller.py`: Trusted host controller managing inference requests, action
   loop execution, deadline budgets, Git patch generation, and run artifacts.
+- `inference.py`: Bounded HTTP transport for the controller's OpenAI SDK client
+  (per-request wall-clock deadline on every socket operation, received-byte cap,
+  no compressed bodies, no redirects; requests outside a budget fail closed).
+  It replaces the pool of the pinned `httpx` transport, so check it when
+  upgrading `openai`/`httpx`; `inference.unsupported()` refuses other major lines
+  (SDK 3.x ships its own HTTP client).
 - `execution.py`: Disposable `--network none` worker and read-only verifier
   containers (`Worker`, `verify`, `bounded_process`).
 - `agent.py`: Action parsing/validation (`run_bash`, `finish_task`, `<bash>`,
@@ -94,7 +100,9 @@ and only stop when it passes.
   but skips the scan step.
 - The `ci.yml` `test` job installs a pinned, checksum-verified `osv-scanner` and
   sets `SANDBOX_REQUIRE_OSV_SCANNER=1`, so the real offline scanner test fails
-  instead of skipping. The `compose` job validates both Compose files and builds
+  instead of skipping. It also installs the hashed `requirements-controller.txt`
+  and sets `SANDBOX_REQUIRE_CONTROLLER_DEPS=1`, so the bounded-transport tests
+  run the pinned SDK against slow, oversized, and compressed loopback servers. The `compose` job validates both Compose files and builds
   the Compose `sandbox` image.
 - `DockerBoundaryTests` use the `python313` fixture and skip under any other
   `SANDBOX_TEST_PROFILE`; the isolation they test is the same for every profile.
@@ -119,11 +127,9 @@ The items below are proposed future work and are **not** implemented yet:
    size limits, and concurrency caps. Add automated network probes verifying
    isolation from the host gateway, LAN/internet routes, DNS, IPv6, and sibling
    containers, and tighten legacy Compose parity (`docker-compose.prepared.yml`
-   currently uses `read_only: false`). The same work should bound the host
-   controller's inference transport: cap received/decoded response bytes before
-   deserialization and enforce a cancellable wall-clock deadline across each
-   complete request, including model discovery (tested with a slow, oversized
-   fake transport).
+   currently uses `read_only: false`). The host controller's own transport is
+   already bounded (`inference.py`); the gateway would bring the same limits to
+   legacy Compose.
 2. **Model-persisted investigation summaries & exact tokenization:**
    Persist the condensed history record to run artifacts and evaluate
    model-written or structured investigation state outside the sliding window.

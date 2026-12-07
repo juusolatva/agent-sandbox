@@ -87,10 +87,12 @@ that reason, Compose passes only a fixed dummy API key into the sandbox and does
 not support inference servers that require credentials.
 
 The controller supports plaintext HTTP when pointed at a local or operator-specified
-endpoint. Inference requests are bounded by a per-request timeout, the remaining run
-deadline checked before each request, and a response token limit, but not by a cap on
-received bytes or a wall-clock limit across a slow, trickling response; a misbehaving
-endpoint can therefore exceed the run's memory or time budget while holding a campaign
-lock. A bounded transport is planned with the inference gateway (roadmap item 1). Older version 1 campaigns lack prepared-state integrity checks. These limitations
+endpoint. Its inference transport clamps every socket connect, TLS handshake, read, and
+write to a wall-clock deadline for the whole request (`LLM_TIMEOUT`, capped by the
+remaining run deadline), counts received bytes against `LLM_MAX_RESPONSE_BYTES` before
+the SDK parses anything, refuses compressed responses so the decoded size equals the
+received size, and follows no redirects. DNS resolution is not cancellable and can
+outlast the deadline; use an IP address or a local resolver for the endpoint. Legacy
+Compose (`agent.py`) has none of these bounds. Older version 1 campaigns lack prepared-state integrity checks. These limitations
 are not blanket exclusions. The recorded decision to monitor unresolved base-image CVEs
 does not suppress new evidence of exploitability or impact.
