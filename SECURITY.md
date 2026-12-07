@@ -9,7 +9,7 @@ images, Compose configurations, and CI.
 
 The primary workflow is `sandbox.py run` and its campaign commands. Legacy
 Compose runs `agent.py` inside the command container and has different boundaries:
-it permits access to the inference proxy and, by default, a host workspace mount.
+it permits access to the inference gateway and, by default, a host workspace mount.
 Do not assume the primary workflow's isolation applies to Compose.
 
 ## Threat Model and Trust Boundaries
@@ -81,10 +81,30 @@ offline operation, or passing tests alone do not establish low severity.
 
 Containers share the host kernel. Per-volume and aggregate artifact disk quotas
 are absent. Protected tests cannot prove correctness or defeat every deliberately
-test-aware program. Legacy Compose shares command and inference trust boundaries;
-its prepared override also permits a writable container root filesystem. For
-that reason, Compose passes only a fixed dummy API key into the sandbox and does
-not support inference servers that require credentials.
+test-aware program. Legacy Compose shares command and inference trust boundaries:
+model commands run in the same container as `agent.py`, so they can send their own
+requests to the inference server. For that reason, Compose passes only a fixed dummy
+API key into the sandbox and does not support inference servers that require
+credentials.
+
+The legacy Compose sandbox sits on an `internal` network whose bridge uses gateway
+mode `isolated` (Docker Engine 28 or later). A plain `internal` bridge still has an
+address on the Docker host, through which containers reach host services listening on
+`0.0.0.0` or `::`, including the inference server itself, bypassing the gateway. The
+sandbox's only peer is `llm-gateway` (`docker/gateway.py`). It forwards `GET /v1/models`
+and non-streaming `POST /v1/chat/completions` for the allowlisted `LLM_MODEL`, accepts
+only standard chat-completion fields (server-specific ones such as `n_predict` or
+`options` could override its limits upstream), re-encodes request JSON, and caps
+`max_tokens`. It forwards no client headers, refuses compressed
+upstream bodies, and bounds request and response size, client and upstream wall-clock
+time, concurrent requests, and connections. The gateway cannot stop the sandbox from
+spending the allowed model's capacity within those limits. `tests/test_compose_network.py`
+runs `docker/network_probe.py` inside the sandbox to check that DNS, the internet, the
+LAN, the host (including a listener on all host addresses), IPv6, and every neighbour
+except the gateway's port are unreachable. The prepared override keeps the root
+filesystem read-only and holds `/home/agent` in an anonymous volume that
+`docker compose run --rm` discards. An engine that ignores the isolated gateway mode
+fails the probe; run it after Docker upgrades.
 
 The controller supports plaintext HTTP when pointed at a local or operator-specified
 endpoint. Its inference transport clamps every socket connect, TLS handshake, read, and
@@ -92,7 +112,7 @@ write to a wall-clock deadline for the whole request (`LLM_TIMEOUT`, capped by t
 remaining run deadline), counts received bytes against `LLM_MAX_RESPONSE_BYTES` before
 the SDK parses anything, refuses compressed responses so the decoded size equals the
 received size, and follows no redirects. DNS resolution is not cancellable and can
-outlast the deadline; use an IP address or a local resolver for the endpoint. Legacy
-Compose (`agent.py`) has none of these bounds. Older version 1 campaigns lack prepared-state integrity checks. These limitations
+outlast the deadline; use an IP address or a local resolver for the endpoint. In legacy
+Compose, `agent.py` relies on the gateway for these bounds. Older version 1 campaigns lack prepared-state integrity checks. These limitations
 are not blanket exclusions. The recorded decision to monitor unresolved base-image CVEs
 does not suppress new evidence of exploitability or impact.

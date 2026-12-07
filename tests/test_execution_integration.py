@@ -1,4 +1,5 @@
 """Opt-in Docker tests against a Stage 3 prepared Python fixture."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,9 @@ import controller
 import campaign
 import shlex
 from execution import Worker, verify
+from tests.support import HostListener
+
+PROBE = Path(__file__).resolve().parents[1] / 'docker' / 'network_probe.py'
 
 
 class Message(types.SimpleNamespace):
@@ -51,6 +55,18 @@ class DockerBoundaryTests(unittest.TestCase):
             self.assertNotEqual(worker.execute('touch /opt/sandbox/verification/check.py')[0], 0)
             self.assertNotEqual(verify(self.record, candidate)[0], 0)
         self.assertEqual(verify(self.record)[0], 0)
+
+    def test_worker_network_is_loopback_only(self):
+        listener = HostListener()
+        self.addCleanup(listener.close)
+        source = base64.b64encode(PROBE.read_bytes()).decode()
+        options = shlex.quote(json.dumps({'mode': 'none', 'host_ports': [listener.port]}))
+        with Worker(self.record) as worker:
+            code, output = worker.execute(
+                f"python3 -I -c \"import base64; exec(base64.b64decode('{source}'))\" {options}")
+        report = json.loads(output.strip().splitlines()[-1])
+        self.assertEqual((code, [item for item in report['checks'] if not item['ok']]), (0, []), output[-2000:])
+        self.assertEqual(listener.accepted, [])
 
     def test_detached_process_cannot_survive_command(self):
         with Worker(self.record) as worker:

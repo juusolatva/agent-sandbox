@@ -1,0 +1,17 @@
+# Test-only Compose override: a fake inference server on host_bridge, never on sandbox_net,
+# so the sandbox can reach it only through llm-gateway. Used by tests/test_compose_network.py.
+# Paths are relative to the first Compose file (the repository root).
+services:
+  fake-upstream:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: gateway
+    entrypoint: ["python3", "-I", "/opt/fake/fake_inference.py", "${LLM_MODEL:?}"]
+    volumes:
+      - ./tests/compose/fake_inference.py:/opt/fake/fake_inference.py:ro
+    networks:
+      - host_bridge
+    read_only: true
+    cap_drop:
+      - ALL

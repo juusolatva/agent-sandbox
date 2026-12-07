@@ -7,8 +7,9 @@ services:
     build: !reset null
     volumes: !override
       - ./agent.py:/opt/sandbox/agent.py:ro
+      # Anonymous volume: Docker fills it from the image's /home/agent (the prepared
+      # project and offline caches), so the home stays writable while the root
+      # filesystem stays read-only. `docker compose run --rm` removes it, discarding edits.
+      - /home/agent
     mem_limit: ${PROJECT_MEMORY:-4g}
     pids_limit: 256
-    # The project is baked into the image's workspace, so it must stay writable.
-    # Edits are discarded when the container is removed (see README.md).
-    read_only: false

@@ -22,7 +22,7 @@ The repository supports two workflows:
    multi-target campaigns and offline dependency advisory scans.
 2. **Legacy Docker Compose Mode (`docker-compose.yml`):**
    Runs `agent.py` inside a workspace container attached to an internal-only
-   Docker network alongside an `llm-proxy` sidecar. Useful for quick interactive
+   Docker network alongside an `llm-gateway` sidecar. Useful for quick interactive
    sessions in `./workspace`, though with weaker boundaries than `sandbox.py`
    (see [SECURITY.md](SECURITY.md)).
 
@@ -34,7 +34,8 @@ Trust boundaries and security invariants are documented in
 
 ## Prerequisites
 
-- **Docker** with BuildKit and Compose `2.24.4+`
+- **Docker** with BuildKit and Compose `2.24.4+` (legacy Compose mode needs Docker
+  Engine `28+` for its isolated sandbox network)
 - **Python 3.13+** on the host (for `sandbox.py`, controller, and tests)
 - **Host controller dependencies** (required for `sandbox.py run` and
   `sandbox.py campaign resume`):
@@ -387,9 +388,14 @@ original exit followed by exit `0` on candidate).
 
 For quick single-container sessions backed by a host `./workspace` bind mount,
 `docker-compose.yml` uses a two-container sidecar architecture so the sandbox
-has zero internet or LAN access while still reaching your local inference
-server. The proxy is limited to 16 concurrent connections and small CPU, memory
-and PID limits. Because one container serves every action, the loop kills all
+has no internet, LAN or host access while still reaching your local inference
+server through an allowlisting HTTP gateway (`docker/gateway.py`). The gateway
+forwards only `GET /v1/models` and non-streaming `POST /v1/chat/completions` for
+`LLM_MODEL`, with standard OpenAI request fields only. It caps `max_tokens`, request and response size, wall-clock time,
+concurrent requests and connections, and forwards no client headers. It runs as
+`nobody` with a read-only root filesystem and small CPU, memory and PID limits.
+The sandbox network is `internal` with gateway mode `isolated`, so the Docker
+host has no address on it; this needs Docker Engine 28 or later. Because one container serves every action, the loop kills all
 processes left by an earlier action (`SANDBOX_REAP_STRAYS=1`) before and after
 each command. `agent.py` and its `openai` SDK run from a separate virtualenv
 (`/opt/sandbox/venv`, installed from the hashed `requirements-controller.txt`),
@@ -402,13 +408,14 @@ so model commands see a system Python without them:
 │  • Attached ONLY to `sandbox_net`       │
 │  • Mounts ./workspace (rw), agent.py(ro)│
 └───────────────────┬─────────────────────┘
-                    │ http://llm-proxy:1234/v1
-                    ▼  (sandbox_net: internal=true)
+                    │ http://llm-gateway:1234/v1
+                    ▼  (sandbox_net: internal, isolated)
 ┌─────────────────────────────────────────┐
-│         llm-proxy (alpine/socat)        │
+│     llm-gateway (docker/gateway.py)     │
 │  • Attached to `sandbox_net`            │
 │    AND `host_bridge`                    │
-│  • Forwards TCP 1234 -> LLM_HOST:PORT   │
+│  • Two routes, LLM_MODEL only, capped   │
+│    size/time/concurrency -> LLM_HOST    │
 └───────────────────┬─────────────────────┘
                     │
                     ▼
@@ -442,7 +449,15 @@ so model commands see a system Python without them:
 Files created inside `/home/agent/workspace` appear in `./workspace/` on the
 host. (For a legacy Compose run against a prepared image where edits are
 discarded on exit, combine `docker-compose.yml` with
-`docker-compose.prepared.yml` via `PREPARED_IMAGE`.)
+`docker-compose.prepared.yml` via `PREPARED_IMAGE`. Its root filesystem stays
+read-only; `/home/agent` lives in an anonymous volume that `run --rm` removes.)
+
+To check the isolation on your Docker host, run the Compose network tests. They
+use a fake inference server, not yours:
+
+```bash
+SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
+```
 
 ### Compose Stopping Modes & Context Protection
 
@@ -465,17 +480,21 @@ discarded on exit, combine `docker-compose.yml` with
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LLM_HOST` | *(required in Compose)* | Host/IP used by `llm-proxy` (falls back to `LM_STUDIO_HOST` if set) |
+| `LLM_HOST` | *(required in Compose)* | Hostname or IPv4 address `llm-gateway` forwards to (falls back to `LM_STUDIO_HOST` if set) |
 | `LLM_PORT` | `1234` | Port of the inference server (falls back to `LM_STUDIO_PORT` if set) |
-| `LLM_MODEL` | *(required)* | Model ID served by the inference endpoint |
-| `OPENAI_BASE_URL` | `http://127.0.0.1:1234/v1` | Host controller inference base URL (same as `--base-url`). Compose always uses `http://llm-proxy:1234/v1` and ignores this variable |
+| `LLM_MODEL` | *(required)* | Model ID served by the inference endpoint; in Compose, the only model `llm-gateway` forwards |
+| `OPENAI_BASE_URL` | `http://127.0.0.1:1234/v1` | Host controller inference base URL (same as `--base-url`). Compose always uses `http://llm-gateway:1234/v1` and ignores this variable |
 | `OPENAI_API_KEY` | `local` | Host controller API key, read from the host shell. Compose always passes the dummy `local` and never forwards real credentials into the sandbox, so use the host controller for servers that require authentication |
 | `MAX_ITERATIONS` | `20` | Max steps per task (`0` = unlimited) |
 | `MAX_HISTORY_MESSAGES` | `24` | Sliding window size in messages (`0` disables) |
 | `MAX_CONTEXT_TOKENS` | `12000` | Estimated prompt-token budget (`0` disables) |
 | `MAX_SUMMARY_CHARS` | `3000` | Condensed record cap for trimmed steps (`0` disables) |
 | `COMMAND_TIMEOUT` | `30` | Legacy Compose timeout in seconds per shell command (`agent.py`); `sandbox.py run` uses the manifest `timeout` or `--command-timeout` |
-| `LLM_TIMEOUT` | `120` | Timeout in seconds per inference API call. The host controller enforces it as a wall-clock limit across the whole request, capped by the remaining run deadline (model discovery: at most 5 seconds) |
+| `GATEWAY_MAX_TOKENS` | `4096` | Compose only: `llm-gateway` lowers `max_tokens` (and `max_completion_tokens`) to this |
+| `GATEWAY_MAX_REQUEST_BYTES` | `1048576` | Compose only: largest request body `llm-gateway` accepts |
+| `GATEWAY_MAX_RESPONSE_BYTES` | `8388608` | Compose only: largest upstream response `llm-gateway` relays |
+| `GATEWAY_MAX_CONCURRENT` | `2` | Compose only: concurrent upstream requests; more get HTTP 429 |
+| `LLM_TIMEOUT` | `120` | Timeout in seconds per inference API call. In Compose it is also `llm-gateway`'s wall-clock limit per upstream request. The host controller enforces it as a wall-clock limit across the whole request, capped by the remaining run deadline (model discovery: at most 5 seconds) |
 | `LLM_MAX_RESPONSE_BYTES` | `8388608` | Host controller only: bytes, headers included, that one inference response may send before the request fails (minimum `1024`). The controller asks for uncompressed responses and refuses compressed ones, does not follow redirects, and ignores `HTTP(S)_PROXY` |
 | `VERIFY_CMD` | *(empty)* | Legacy Compose bash check required before completion |
 | `CONTINUOUS` | `0` | Set to `1` to repeat completed cycles (`agent.py`) |
