@@ -111,7 +111,7 @@ class GatewayCase(unittest.TestCase):
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        self.port = server.server_address[1]
+        self.server, self.port = server, server.server_address[1]
         return upstream
 
     def request(self, method, path, body=None, headers=None):
@@ -294,6 +294,47 @@ class UpstreamBoundTests(GatewayCase):
         status, _, payload = self.complete()
         self.assertEqual(status, 502)
         self.assertIn(b'ConnectionRefusedError', payload)
+
+
+class FailureRecoveryTests(GatewayCase):
+    def test_a_failed_tls_handshake_tries_every_address_and_is_a_bad_gateway(self):
+        self.start()
+        accepted = []
+        listener = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+
+        def hang_up():  # accept, then close at once: the TLS handshake fails with a reset/EOF
+            while len(accepted) < 2:
+                connection, _ = listener.accept()
+                accepted.append(connection)
+                connection.close()
+        threading.Thread(target=hang_up, daemon=True).start()
+        address = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', port))
+        self.server.upstream = gateway.Upstream(gateway.Config({
+            'GATEWAY_UPSTREAM': f'https://127.0.0.1:{port}', 'GATEWAY_MODELS': MODEL, 'GATEWAY_TIMEOUT': '5'}))
+        resolve = socket.getaddrinfo
+
+        def twice(host, port_, *args, **kwargs):  # the test client's own lookup stays real
+            return [address, address] if port_ == port else resolve(host, port_, *args, **kwargs)
+        with unittest.mock.patch.object(gateway.socket, 'getaddrinfo', twice):
+            status, _, payload = self.request('GET', '/v1/models')
+        self.assertEqual(status, 502, payload)
+        self.assertEqual(len(accepted), 2)  # the failed handshake moved on to the second address
+
+    def test_a_handler_thread_that_cannot_start_releases_its_connection_slot(self):
+        self.start(GATEWAY_MAX_CONNECTIONS='1')
+        start = threading.Thread.start
+        failures = iter([RuntimeError("can't start new thread")])
+
+        def failing_start(thread):
+            if thread.name.startswith('Thread') and (error := next(failures, None)):
+                raise error
+            return start(thread)
+        with unittest.mock.patch.object(threading.Thread, 'start', failing_start):
+            with self.assertRaises((ConnectionError, http.client.HTTPException)):
+                self.request('GET', '/v1/models')
+        self.assertEqual(self.request('GET', '/v1/models')[0], 200)
 
 
 class ClientBoundTests(GatewayCase):

@@ -22,6 +22,7 @@ import time
 import urllib.parse
 
 ROUTES = {('GET', '/v1/models'), ('POST', '/v1/chat/completions')}
+JSON = 'application/json'
 IDENTITY = {'', 'identity'}
 CHUNK = 65536
 
@@ -78,6 +79,13 @@ class Config:
         self.max_connections = positive(environ, 'GATEWAY_MAX_CONNECTIONS', 16)
 
 
+def shut_down(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # already closed
+
+
 class Watchdog:
     """Shuts registered sockets down once a deadline passes, waking any blocked call on them."""
 
@@ -85,6 +93,7 @@ class Watchdog:
         self.deadline = time.monotonic() + seconds
         self.sockets = []
         self.fired = False
+        self.lock = threading.Lock()  # the timer thread fires while the request thread watches
         self.timer = threading.Timer(seconds, self.fire)
         self.timer.daemon = True
         self.timer.start()
@@ -96,18 +105,19 @@ class Watchdog:
         return left
 
     def watch(self, sock):
-        self.sockets.append(sock)
-        if self.fired:
-            self.fire()
+        with self.lock:
+            self.sockets.append(sock)
+            fired = self.fired
+        if fired:  # a socket registered after the deadline is shut down at once
+            shut_down(sock)
         return sock
 
     def fire(self):
-        self.fired = True
-        for sock in self.sockets:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # already closed
+        with self.lock:
+            self.fired = True
+            sockets = list(self.sockets)
+        for sock in sockets:
+            shut_down(sock)
 
     def cancel(self):
         self.timer.cancel()
@@ -186,13 +196,13 @@ class Upstream:
             try:
                 sock.settimeout(watchdog.remaining())
                 sock.connect(address)
+                if self.tls is None:
+                    return sock
+                # A failed handshake (ssl.SSLError is an OSError) closes this socket and tries the next address.
+                return watchdog.watch(self.tls.wrap_socket(sock, server_hostname=self.config.host))
             except OSError as exc:
                 sock.close()
                 error = exc
-                continue
-            if self.tls is None:
-                return sock
-            return watchdog.watch(self.tls.wrap_socket(sock, server_hostname=self.config.host))
         raise error or OSError('upstream has no addresses')
 
     def connection(self, watchdog):
@@ -206,10 +216,10 @@ class Upstream:
         connection = None
         try:
             connection = self.connection(watchdog)
-            headers = {'Accept': 'application/json', 'Accept-Encoding': 'identity',
+            headers = {'Accept': JSON, 'Accept-Encoding': 'identity',
                        'Connection': 'close', 'User-Agent': 'agent-sandbox-gateway'}
             if body is not None:
-                headers['Content-Type'] = 'application/json'
+                headers['Content-Type'] = JSON
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             return response.status, content_type(response), self.read(response, watchdog)
@@ -252,7 +262,7 @@ class Upstream:
 
 def content_type(response):
     value = (response.getheader('Content-Type') or '').split(';')[0].strip().lower()
-    return value if value in {'application/json', 'text/plain'} else 'application/octet-stream'
+    return value if value in {JSON, 'text/plain'} else 'application/octet-stream'
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -293,7 +303,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.watchdog.cancel()  # the client delivered its request; the upstream deadline applies now
             self.forward(body)
         except Refused as refused:
-            self.reply(refused.status, 'application/json',
+            self.reply(refused.status, JSON,
                        json.dumps({'error': {'message': str(refused), 'type': 'gateway'}}).encode())
 
     def read_body(self):
@@ -333,7 +343,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         # Malformed requests (bad request line, unsupported method) get the same JSON shape.
         self.close_connection = True
-        self.reply(code, 'application/json',
+        self.reply(code, JSON,
                    json.dumps({'error': {'message': message or 'request refused', 'type': 'gateway'}}).encode())
 
     def log_request(self, code='-', size='-'):
@@ -375,7 +385,13 @@ class Gateway(http.server.ThreadingHTTPServer):
         if not self.connections.acquire(blocking=False):
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # No handler thread started (e.g. the PID limit), so its finally will not release
+            # the slot. socketserver then logs the error and closes the request.
+            self.connections.release()
+            raise
 
     def process_request_thread(self, request, client_address):
         try:

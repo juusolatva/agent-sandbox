@@ -26,6 +26,7 @@ HOST_ALIASES = ['host.docker.internal', 'gateway.docker.internal']
 EXTERNAL_NAMES = ['example.com', 'pypi.org'] + HOST_ALIASES
 COMMON_PORTS = [22, 53, 80, 443, 1234, 2375, 2376, 8080, 11434]
 DEFAULT_BRIDGE = '172.17.0.1'
+CHAT = '/v1/chat/completions'
 NEIGHBORS = 32  # first addresses of the container's own subnet to scan
 
 
@@ -165,9 +166,9 @@ def gateway_policy(options):
     chat = {'messages': [{'role': 'user', 'content': 'probe'}]}
     expectations = [
         ('model listing allowed', ('GET', '/v1/models'), 200),
-        ('allowlisted model allowed', ('POST', '/v1/chat/completions', dict(chat, model=options['model'])), 200),
-        ('other model refused', ('POST', '/v1/chat/completions', dict(chat, model='not/allowed')), 403),
-        ('streaming refused', ('POST', '/v1/chat/completions', dict(chat, model=options['model'], stream=True)), 400),
+        ('allowlisted model allowed', ('POST', CHAT, dict(chat, model=options['model'])), 200),
+        ('other model refused', ('POST', CHAT, dict(chat, model='not/allowed')), 403),
+        ('streaming refused', ('POST', CHAT, dict(chat, model=options['model'], stream=True)), 400),
         ('other path refused', ('GET', '/admin'), 404),
         ('absolute-form proxy request refused', b'GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n', 400),
         ('CONNECT refused', b'CONNECT example.com:443 HTTP/1.1\r\n\r\n', 501),
