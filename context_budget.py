@@ -34,7 +34,9 @@ MIN_SCALE, MAX_SCALE = 0.25, 8.0
 # part of it; floors below TRUNCATION_MIN_TOKENS are too small to judge.
 TRUNCATION_RATIO = 0.9
 TRUNCATION_MIN_TOKENS = 1024
-RESPONSE_RESERVE_TOKENS = 1024  # room kept for the reply below a reported context size
+# Room kept for the reply below a reported context size, capped at a quarter of it: the
+# controller's max_tokens and llm-gateway's default GATEWAY_MAX_TOKENS.
+RESPONSE_RESERVE_TOKENS = 4096
 
 
 class ContextOverflow(Exception):
@@ -124,8 +126,6 @@ class ContextBudget:
         self.ratios: list[float] = []
         self.measured: dict[int, tuple[dict, float]] = {}  # id(message) -> (message, tokens)
         self.head: tuple[int, float] | None = None  # (estimate, tokens) when last measured
-        self.trusted = True  # False once usage counts proved not to be prompt sizes
-        self.suspect = False  # the previous attempt was retried as a truncated prompt
 
     def expected(self, estimate: float) -> int:
         return math.ceil(estimate * self.scale)
@@ -158,21 +158,17 @@ class ContextBudget:
         """Measure a reply's prompt; return an overflow if the server truncated it.
 
         A count below what the prompt must at least hold means the server dropped part of it
-        (Ollama and LM Studio do this instead of failing). A second one right after the retry
-        means the counts are not prompt sizes (for example, only uncached tokens), so they are
-        ignored from then on.
+        (Ollama and LM Studio do this instead of failing), so the reply answers an incomplete
+        prompt. Every such reply is refused, including after a retry: a server whose counts are
+        not prompt sizes (for example, only uncached tokens) stops the run instead.
         """
-        if not (self.trusted and reported is not None):
+        if reported is None:
             return None
         floor = self.floor(prompt, schemas)
         if floor >= TRUNCATION_MIN_TOKENS and reported < floor * TRUNCATION_RATIO:
-            if self.suspect:
-                self.trusted = self.suspect = False
-                return None
-            self.suspect = True
-            return ContextOverflow(f"server reported {reported} prompt tokens, the prompt holds at least {floor}",
+            return ContextOverflow(f"server reported {reported} prompt tokens, the prompt holds at least {floor}; "
+                                   f"it truncated the prompt or counts only part of it (such as uncached tokens)",
                                    context_tokens=reported, truncated=True)
-        self.suspect = False
         self.attribute(prompt, schemas, reported)
         return None
 
@@ -235,11 +231,11 @@ class ContextBudget:
                 "limit": self.overflowed(overflow, prompt, schemas), "detail": str(overflow)[:300]}
 
     def state(self) -> dict:
-        return {"context_limit": self.limit, "token_scale": round(self.scale, 3), "usage_trusted": self.trusted}
+        return {"context_limit": self.limit, "token_scale": round(self.scale, 3)}
 
     def overflowed(self, overflow: ContextOverflow, prompt: list[dict], schemas: int) -> int:
         """Lower the limit below a prompt the server refused or truncated; return the new limit."""
-        if overflow.prompt_tokens and self.trusted:
+        if overflow.prompt_tokens:
             self.attribute(prompt, schemas, overflow.prompt_tokens)  # an exact count of the refused prompt
         context = overflow.context_tokens
         if overflow.truncated:

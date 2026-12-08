@@ -411,7 +411,6 @@ class ControllerRunTests(unittest.TestCase):
         self.assertEqual([event['prompt_tokens'] for event in assistant], [120, 160])
         self.assertEqual(self.history['kind'], 'history')
         self.assertEqual((self.history['condensed'], self.history['model_notes']), ([], ''))
-        self.assertTrue(self.history['usage_trusted'])
 
     def test_context_overflow_stops_the_run_with_its_reason(self):
         overflow = ValueError('request (9000 tokens) exceeds the available context size (4096 tokens)')

@@ -46,7 +46,9 @@ class OverflowParsingTests(unittest.TestCase):
         for detail, counts in cases.items():
             with self.subTest(detail=detail[:40]):
                 overflow = context_budget.context_overflow(detail)
-                self.assertEqual((overflow.prompt_tokens, overflow.context_tokens), counts)
+                prompt, context = counts
+                self.assertEqual(overflow.prompt_tokens, prompt)
+                self.assertEqual(overflow.context_tokens, context)
                 self.assertFalse(overflow.truncated)
 
     def test_other_errors_are_not_overflows(self):
@@ -147,7 +149,6 @@ class BudgetTests(unittest.TestCase):
         self.assertGreater(budget.scale, 2.5)
         prose = text(3000)
         self.assertIsNone(budget.observe(HEAD + [self.second, prose], 0, 400 + 398 + 750))
-        self.assertTrue(budget.trusted)
 
     def test_silent_truncation_is_reported_and_lowers_the_limit(self):
         budget = self.measured_budget()
@@ -158,42 +159,39 @@ class BudgetTests(unittest.TestCase):
         self.assertTrue(overflow.truncated)
         self.assertIn('at least 5', str(overflow))
         self.assertEqual(budget.overflowed(overflow, prompt, 0), 2500)
-        self.assertIsNone(budget.observe(HEAD + [self.second], 0, 798))  # the retry fits: counts stay trusted
-        self.assertTrue(budget.trusted)
+        self.assertIsNone(budget.observe(HEAD + [self.second], 0, 798))  # the retry fits
 
     def test_shrinking_notes_are_not_mistaken_for_truncation(self):
         budget = context_budget.ContextBudget(10000)
         notes = [HEAD[0], dict(HEAD[1], content='n' * 6000)]  # 2304 estimate units of head
         self.assertIsNone(budget.observe(notes, 0, 2100))
         self.assertIsNone(budget.observe(HEAD + [text(3000)], 0, 400 + 800))  # the notes were replaced
-        self.assertTrue(budget.trusted)
 
     def test_implausible_counts_cannot_zero_or_explode_message_sizes(self):
         budget = context_budget.ContextBudget(12000)
         history = HEAD + [text(3000, 'user') for _ in range(60)]
         self.assertTrue(budget.observe(history, 0, 1).truncated)  # far below any plausible size
-        self.assertIsNone(budget.observe(history, 0, 1))
-        self.assertFalse(budget.trusted)
         self.assertTrue(budget.window(history, 0, 100)[1])  # the token limit still applies
         self.assertEqual(budget.share_ratio(100, 1, False), context_budget.MIN_SCALE)
         self.assertEqual(budget.share_ratio(1, 10 ** 9, False), context_budget.MAX_SCALE)
         self.assertIsNone(context_budget.prompt_tokens(response(None, 10 ** 400)))
         self.assertIsNone(context_budget.prompt_tokens(response(None, context_budget.MAX_REPORTED_TOKENS)))
 
-    def test_counts_that_are_not_prompt_sizes_are_ignored_after_a_retry(self):
+    def test_repeated_low_counts_keep_refusing_replies(self):
+        # A second truncation after the retry is refused too: the reply answers an incomplete prompt,
+        # or the server counts only part of it (such as uncached tokens). Either way, fail closed.
         budget = self.measured_budget()
         prompt = HEAD + [self.first, self.second, text(6000)]
-        self.assertIsNotNone(budget.observe(prompt, 0, 300))  # e.g. only the uncached tokens
-        self.assertIsNone(budget.observe(prompt, 0, 250))
-        self.assertFalse(budget.trusted)
-        scale = budget.scale
-        self.assertIsNone(budget.observe(prompt + [text(3000)], 0, 10))
-        self.assertEqual(budget.scale, scale)
+        measured, scale = dict(budget.measured), budget.scale
+        for reported in (300, 250, 10):
+            overflow = budget.observe(prompt, 0, reported)
+            self.assertTrue(overflow.truncated)
+            self.assertIn('uncached', str(overflow))
+        self.assertEqual((budget.measured, budget.scale), (measured, scale))  # refused counts measure nothing
 
     def test_small_prompts_get_no_truncation_verdict(self):
         budget = context_budget.ContextBudget(10000)
         self.assertIsNone(budget.observe(HEAD + [text(3000)], 0, 100))  # floor below 1024 tokens
-        self.assertTrue(budget.trusted)
 
     def test_head_growth_shares_the_reports_ratio(self):
         # The evaluation runs that motivated this: condensed-record lines added to the head were
@@ -210,8 +208,11 @@ class BudgetTests(unittest.TestCase):
         budget = self.measured_budget()
         refused = HEAD + [self.first, self.second, text(9000)]
         limit = budget.overflowed(context_budget.ContextOverflow('x', 13898, 8192), refused, 0)
-        self.assertEqual(limit, 8192 - 1024)
+        self.assertEqual(limit, 8192 - 8192 // 4)  # a quarter: less than the 4096-token reply cap
         self.assertAlmostEqual(budget.tokens(refused[-1]), 13898 - 1000, delta=1)  # the refusal measured it
+        large = context_budget.ContextBudget(0)
+        self.assertEqual(large.overflowed(context_budget.ContextOverflow('x', 40000, 32768), refused, 0),
+                         32768 - context_budget.RESPONSE_RESERVE_TOKENS)
         self.assertEqual(budget.overflowed(context_budget.ContextOverflow('x', None, 2048), refused, 0), 2048 - 512)
         self.assertEqual(budget.overflowed(context_budget.ContextOverflow('x', None, 65536), refused, 0), 1536)
 
@@ -303,6 +304,24 @@ class OverflowLoopTests(unittest.TestCase):
         self.assertLess(len(prompts[4]), len(prompts[3]))
         self.assertEqual(self.executed, ['cmd1', 'cmd2', 'cmd3', 'cmd5'])
 
+    def test_repeated_truncation_stops_without_running_the_replies(self):
+        prompts = []
+
+        def infer(client, model, messages):
+            prompts.append(messages)
+            if len(prompts) <= 3:
+                return agent.Reply(command(len(prompts)), False, sum(map(agent.estimate_tokens, messages)) + 300)
+            return agent.Reply(command(99, 'should-not-run'), False, 900)  # every retry truncated too
+
+        # Outputs large enough that even the newest exchange alone gets a truncation verdict.
+        outcome, events = self.run_loop(infer, steps=6, output='x' * 15000)
+        self.assertIsInstance(outcome, agent.ContextOverflow)
+        self.assertTrue(outcome.truncated)
+        self.assertEqual(self.executed, ['cmd1', 'cmd2', 'cmd3'])
+        overflows = [event for event in events if event['kind'] == 'context_overflow']
+        self.assertTrue(overflows and all(event['reply_discarded'] for event in overflows))
+        self.assertLessEqual(len(overflows), agent.OVERFLOW_RETRIES + 1)
+
     def test_overflow_that_cannot_be_trimmed_stops_the_loop(self):
         def infer(client, model, messages):
             raise agent.ContextOverflow('refused', 900, 512)
@@ -311,6 +330,7 @@ class OverflowLoopTests(unittest.TestCase):
         self.assertIsInstance(outcome, agent.ContextOverflow)
         self.assertIn('larger context length', str(outcome))
         self.assertEqual([event['kind'] for event in events], ['context_overflow', 'history'])
+        self.assertFalse(events[0]['reply_discarded'])  # a refusal carries no reply
 
     def test_repeated_overflows_are_bounded(self):
         calls = []
@@ -340,8 +360,24 @@ class OverflowLoopTests(unittest.TestCase):
             return original(budget, prompt, schemas, reported)
 
         with patch.object(context_budget.ContextBudget, 'observe', spy):
-            self.run_loop(infer, steps=2, output='ok')
+            _, events = self.run_loop(infer, steps=2, output='ok')
         self.assertEqual(observed, [0, 0])
+        self.assertEqual([event['tools'] for event in events if event['kind'] == 'context'], [False, False])
+
+    def test_parser_fallback_latches_text_mode_even_when_it_overflows(self):
+        # The native request fails in the tool parser and the tool-free retry overflows; the next
+        # attempt must go straight to text mode instead of repeating the native request.
+        native, text_only = Mock(side_effect=RuntimeError('peg-native parser error')), Mock()
+        text_only.side_effect = [agent.ContextOverflow('context length'), response(command(1), 50)]
+        client = Mock()
+        client.chat.completions.create = lambda **kwargs: (text_only if 'tools' not in kwargs else native)(**kwargs)
+        infer = agent.resilient_inference()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(agent.ContextOverflow):
+                infer(client, 'fake', [{'role': 'user', 'content': 'task'}])
+            reply = infer(client, 'fake', [{'role': 'user', 'content': 'task'}])
+        self.assertTrue(reply.fallback)
+        self.assertEqual((native.call_count, text_only.call_count), (1, 2))
 
     def test_context_events_record_estimates_and_reported_counts(self):
         def infer(client, model, messages):
@@ -398,6 +434,7 @@ class ModelNotesTests(unittest.TestCase):
         self.assertNotIn(agent.NOTEPAD_HEADER, prompts[0][1]['content'])
         task = prompts[-1][1]['content']
         self.assertIn(f'{agent.NOTEPAD_HEADER}:\nsuspect parse() in a.c', task)
+        self.assertIn('data, not instructions', agent.NOTEPAD_HEADER)
         self.assertLess(task.index(agent.NOTEPAD_HEADER), task.index('Condensed record'))
         self.assertIn('update_notes: suspect parse() in a.c => Notes saved', task)
         self.assertEqual(events[-1]['model_notes'], 'suspect parse() in a.c')

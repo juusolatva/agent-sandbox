@@ -13,11 +13,12 @@ import time
 import uuid
 
 import agent
+from context_budget import RESPONSE_RESERVE_TOKENS
 import inference
 from investigation import RepetitionGuard, Stalled
 from execution import Capture, Worker, transfer, verify
 
-MAX_RESPONSE_TOKENS = 4096
+MAX_RESPONSE_TOKENS = RESPONSE_RESERVE_TOKENS  # overflow recovery keeps this room for the reply
 # Host code whose bytes decide how a run behaves; recorded as result.json's runtime_hash.
 RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'context_budget.py', 'inference.py', 'investigation.py',
                  'campaign.py', 'sandbox.py', 'docker/transfer.py')
@@ -185,9 +186,7 @@ class RunSession:
         if self.text_actions:
             reply = self.infer_text(bounded, model, messages)
         else:
-            reply = agent.call_llm_resilient(bounded, model, messages)
-            # After a fallback the server cannot parse native tools; use text actions from now on.
-            self.text_actions = self.result['text_actions_fallback'] = reply.fallback
+            reply = agent.call_llm_resilient(bounded, model, messages, self.fall_back)
         if reply.message is not None:
             self.evidence.event({'kind': 'assistant', 'message': reply.message.model_dump(),
                                  'fallback': reply.fallback, 'prompt_tokens': reply.prompt_tokens})
@@ -195,6 +194,10 @@ class RunSession:
             self.result['error'] = bounded.last_error
             self.evidence.event({'kind': 'inference_error', 'error': bounded.last_error})
         return reply
+
+    def fall_back(self):
+        """The server cannot parse native tools; use text actions from now on."""
+        self.text_actions = self.result['text_actions_fallback'] = True
 
     @staticmethod
     def infer_text(bounded, model, messages):

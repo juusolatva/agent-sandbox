@@ -277,11 +277,12 @@ Each run writes controller-owned artifacts under `artifacts/runs/<run-id>/`
 - `events.jsonl`: validated command results, assistant action messages (with the
   server's `prompt_tokens`), and context accounting: a `context` event per
   request (estimated and reported prompt tokens, current limit), `condensed`
-  events with the record lines of trimmed steps, and `context_overflow` events.
+  events with the record lines of trimmed steps, and `context_overflow` events
+  (`reply_discarded` is true when the server answered a silently truncated
+  prompt: the assistant event just before it was logged but not acted on).
 - `history.json`: the final condensed record (all retained lines, the omitted
   count, and the rendered text the model saw), the model's notes, and the
-  learned context limit, the token scale for unsent content, and whether the
-  server's counts were trusted.
+  learned context limit, and the token scale for unsent content.
 - `controller.log`: bounded execution and loop diagnostics.
 - `original.json` and `candidate.json`: regular-file source snapshots
   (transfer limits: regular files only, max `5,000` files / `16 MiB`; symlinks,
@@ -485,29 +486,33 @@ SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
   and appended to the task prompt view.
 - **Server-calibrated token accounting:** Ollama and LM Studio expose no
   tokenizer endpoint, so `context_budget.py` measures prompts with the server's
-  own `usage.prompt_tokens`. Each reported count is split into exact per-message
-  counts: messages measured in an earlier reply keep theirs, and the remainder
-  is shared at one ratio by the messages sent for the first time and the growth
-  of the head (system prompt, task view with the condensed record and notes, and
-  tool schemas). Only content not yet sent is estimated: 3 characters per token,
+  own `usage.prompt_tokens`. Each reported total is exact; it is split into
+  per-message counts (an allocation, not a per-message measurement): messages
+  measured in an earlier reply keep theirs, and the remainder is shared at one
+  ratio by the messages sent for the first time and the growth of the head
+  (system prompt, task view with the condensed record and notes, and tool
+  schemas). Only content not yet sent is estimated: 3 characters per token,
   scaled by the largest ratio of measured tokens to that estimate over the last
   4 replies that measured new messages (shell listings and CSV data often run at
   1 to 2 characters per token). When a server refuses an over-long prompt
   (llama.cpp's `exceed_context_size_error`, also relayed by Ollama and LM
   Studio, or vLLM's maximum-context error), the loop takes the reported prompt
   size as an exact count, lowers its limit to the reported context minus room
-  for the reply, trims further, and retries (at most 3 times per step; after the
-  third the run stops with `context_overflow`). Some servers instead truncate
-  silently and answer (Ollama for some models, LM Studio's overflow policy); a
-  reported count below 90% of what the prompt must at least hold (its measured
-  messages, plus the head and new content at 12 characters per token) is treated
+  for the reply (4096 tokens, the controller's `max_tokens`, or a quarter of the
+  context if that is less), trims further, and retries (at most 3 times per
+  step; after the third the run stops with `context_overflow`). Some servers
+  instead truncate silently and answer (Ollama for some models, LM Studio's
+  overflow policy); a reported count below 90% of what the prompt must at least
+  hold (its measured messages, plus the head and new content at 12 characters
+  per token; prompts whose floor is under 1024 tokens get no verdict) is treated
   the same way: the reply is discarded and the limit becomes the reported count.
   Truncation of a prompt dominated by content sent for the first time can go
   unnoticed until later requests, so keep `MAX_CONTEXT_TOKENS` below the loaded
-  context length. If a truncation is reported again on the retry, the counts are
-  not prompt sizes (for example, only uncached tokens) and are ignored for the
-  rest of the run. When even the task plus the newest exchange do not fit, the
-  run stops with `context_overflow`; load the model with a larger context
+  context length. A truncation reported again on a retry is refused the same
+  way, so no action from a truncated prompt runs; a server whose counts are not
+  prompt sizes (for example, only uncached tokens) therefore stops the run with
+  `context_overflow`. When even the task plus the newest exchange do not fit,
+  the run stops with `context_overflow`; load the model with a larger context
   (Ollama `num_ctx` or `OLLAMA_CONTEXT_LENGTH`, LM Studio's context length).
 - **Model notes (`MODEL_NOTES_CHARS`, off by default):** A positive value adds
   an `update_notes` tool (and a `<notes>...</notes>` text action) whose text,
