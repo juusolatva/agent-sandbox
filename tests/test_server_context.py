@@ -29,6 +29,16 @@ class FakeClient:
         return reply
 
 
+class FakeClock:
+    """Stands in for the time module in server_context: monotonic() reads a settable now."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+
 def probe(replies, model, deadline=None, **kwargs):
     client = FakeClient(replies, **kwargs)
     return server_context.ContextProbe(client, model, deadline or time.monotonic() + 60), client
@@ -94,15 +104,15 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(context.context(), 4096)
 
     def test_probing_shares_one_time_budget_per_run(self):
-        clock = [1000.0]
+        clock = FakeClock()
 
         class SlowClient(FakeClient):
             def get(self, url, cast_to, options):
-                clock[0] += options['timeout']  # every request stalls until its timeout
+                clock.now += options['timeout']  # every request stalls until its timeout
                 return super().get(url, cast_to, options)
         client = SlowClient({'/api/ps': {'models': []}})
-        with patch.object(server_context.time, 'monotonic', lambda: clock[0]):
-            context = server_context.ContextProbe(client, 'm', clock[0] + 3600)
+        with patch.object(server_context, 'time', clock):  # the module's clock only
+            context = server_context.ContextProbe(client, 'm', clock.now + 3600)
             for _ in range(20):
                 context.context()
         self.assertAlmostEqual(sum(timeout for _, timeout in client.requests), server_context.PROBE_BUDGET)
