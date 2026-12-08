@@ -57,9 +57,11 @@ class ImageToolTests(unittest.TestCase):
     def test_agent_is_copied_only_into_the_compose_target(self):
         # Copying it into base would rebuild every language image whenever it changes.
         stages = re.split(r'^(?=FROM )', DOCKERFILE, flags=re.MULTILINE)
-        with_agent = [(re.match(r'FROM \S+(?: AS (\S+))?', stage).group(1) or 'unnamed')
-                      for stage in stages if stage.startswith('FROM ') and 'agent.py /opt/sandbox' in stage]
-        self.assertEqual(with_agent, ['sandbox'])
+        for name in ('agent.py', 'context_budget.py'):
+            copy = re.compile(rf'^COPY [^\n]*\b{re.escape(name)} [^\n]*/opt/sandbox/', re.MULTILINE)
+            with_file = [(re.match(r'FROM \S+(?: AS (\S+))?', stage).group(1) or 'unnamed')
+                         for stage in stages if stage.startswith('FROM ') and copy.search(stage)]
+            self.assertEqual(with_file, ['sandbox'], name)
 
     def test_readme_toolchain_table_matches_the_pins(self):
         readme = (ROOT / 'README.md').read_text()

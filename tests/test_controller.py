@@ -333,6 +333,10 @@ class ControllerRunTests(unittest.TestCase):
             run = next(Path(directory).iterdir())
             result = json.loads((run / 'result.json').read_text())
             log = (run / 'controller.log').read_text() if (run / 'controller.log').exists() else ''
+            events = run / 'events.jsonl'
+            self.events = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
+            history = run / 'history.json'
+            self.history = json.loads(history.read_text()) if history.exists() else None
         return code, result, workers, log
 
     @staticmethod
@@ -392,6 +396,32 @@ class ControllerRunTests(unittest.TestCase):
         self.assertEqual(result['max_context_tokens'], controller.agent.MAX_CONTEXT_TOKENS)
         self.assertEqual(result['max_summary_chars'], controller.agent.MAX_SUMMARY_CHARS)
 
+    def test_history_and_context_accounting_are_saved(self):
+        import types
+        replies = [self.reply('<bash>ls</bash>'), self.reply('<done>x</done>')]
+        for reply, count in zip(replies, (120, 160)):
+            reply.usage = types.SimpleNamespace(prompt_tokens=count)
+        code, result, _, _ = self.run_controller(replies)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['model_notes_chars'], controller.agent.MODEL_NOTES_CHARS)
+        context = [event for event in self.events if event.get('kind') == 'context']
+        self.assertEqual([event['prompt_tokens'] for event in context], [120, 160])
+        self.assertFalse(any(event['tools'] for event in context))  # text actions send no schemas
+        assistant = [event for event in self.events if event.get('kind') == 'assistant']
+        self.assertEqual([event['prompt_tokens'] for event in assistant], [120, 160])
+        self.assertEqual(self.history['kind'], 'history')
+        self.assertEqual((self.history['condensed'], self.history['model_notes']), ([], ''))
+        self.assertTrue(self.history['usage_trusted'])
+
+    def test_context_overflow_stops_the_run_with_its_reason(self):
+        overflow = ValueError('request (9000 tokens) exceeds the available context size (4096 tokens)')
+        code, result, _, _ = self.run_controller([overflow])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(result['stop_reason'], 'context_overflow')
+        self.assertIn('larger context length', result['error'])
+        self.assertEqual(self.history['context_limit'], 4096 - 1024)
+        self.assertIn('context_overflow', [event.get('kind') for event in self.events])
+
     def test_parser_fallback_is_sticky_and_clears_its_error(self):
         responses = [ValueError('peg-native parse failure'), self.reply('<bash>ls</bash>'),
                      self.reply('<done>x</done>')]
@@ -428,7 +458,7 @@ class ControllerRunTests(unittest.TestCase):
                                                       TimeoutError('Run deadline exceeded')]
         with patch.object(controller.agent.time, 'sleep') as sleep, \
              patch('sys.stderr'), patch('sys.stdout'):
-            message, fallback = controller.agent.call_llm_resilient(client, 'm', [{'role': 'user', 'content': 'x'}])
+            message = controller.agent.call_llm_resilient(client, 'm', [{'role': 'user', 'content': 'x'}]).message
         self.assertIsNone(message)
         self.assertEqual(client.chat.completions.create.call_count, 2)
         sleep.assert_not_called()

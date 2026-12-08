@@ -12,6 +12,7 @@ import itertools
 import json
 import math
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -20,6 +21,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import IntEnum
+from typing import NamedTuple
+
+from context_budget import (CHARS_PER_TOKEN, ContextBudget, ContextOverflow, error_detail, estimate_tokens,
+                            prompt_tokens, raise_overflow, schema_tokens)
 
 try:
     from openai import APITimeoutError, OpenAI
@@ -51,13 +56,16 @@ API_KEY = os.environ.get("OPENAI_API_KEY", "local")
 MODEL_ENV = os.environ.get("LLM_MODEL", "").strip()
 MAX_ITERATIONS = env_number("MAX_ITERATIONS", 20)  # 0 = infinite steps
 MAX_HISTORY_MESSAGES = env_number("MAX_HISTORY_MESSAGES", 24)
-# Estimated prompt-token budget for the retained history; 0 disables it.
+# Prompt-token budget, including tool schemas, calibrated with the server's reported usage;
+# 0 disables it until the server reports an overflow.
 MAX_CONTEXT_TOKENS = env_number("MAX_CONTEXT_TOKENS", 12000)
 # Character cap for the condensed record of trimmed-away steps; 0 disables it.
 MAX_SUMMARY_CHARS = env_number("MAX_SUMMARY_CHARS", 3000)
+# Character cap for the model's own notes (the update_notes tool); 0 disables the tool.
+MODEL_NOTES_CHARS = env_number("MODEL_NOTES_CHARS", 0)
 SUMMARY_LINE_CHARS = 120
+OVERFLOW_RETRIES = 3  # retries of one step after the server reports an over-long prompt
 MAX_NOTES = 200
-CHARS_PER_TOKEN = 3  # conservative estimate; no tokenizer is available offline
 COMMAND_TIMEOUT = env_number("COMMAND_TIMEOUT", 30, minimum=1)
 VERIFY_CMD = os.environ.get("VERIFY_CMD", "").strip()
 CONTINUOUS = os.environ.get("CONTINUOUS", "0").strip().lower() in {"1", "true", "yes"}
@@ -80,6 +88,9 @@ SYSTEM_PROMPT = """You are an autonomous AI agent running inside an isolated Lin
 Your working directory is /home/agent/workspace.
 Use the `run_bash` tool (or emit a single <bash>...</bash> action) to inspect files, write scripts, and accomplish the user's goal.
 When you have verified that the task is complete, call `finish_task` (or wrap your final summary in <done>...</done>)."""
+NOTES_PROMPT = """
+Older steps leave the conversation as it grows. Use `update_notes` (or a single <notes>...</notes> action) to keep
+findings, hypotheses, and next steps you need later; each call replaces your notes, which stay in the task message."""
 
 TOOLS = [
     {
@@ -117,6 +128,25 @@ TOOLS = [
         },
     },
 ]
+
+NOTES_TOOL = {"type": "function", "function": {
+    "name": "update_notes",
+    "description": "Replace your investigation notes, which stay visible after older steps leave the conversation.",
+    "parameters": {"type": "object", "required": ["notes"], "properties": {"notes": {
+        "type": "string", "description": "The complete notes: findings, hypotheses, and next steps."}}}}}
+
+
+def notes_enabled() -> bool:
+    return MODEL_NOTES_CHARS > 0
+
+
+def active_tools() -> list[dict]:
+    return TOOLS + [NOTES_TOOL] if notes_enabled() else TOOLS
+
+
+def system_prompt() -> str:
+    return SYSTEM_PROMPT + NOTES_PROMPT if notes_enabled() else SYSTEM_PROMPT
+
 
 def text_action_body(text: str, tag: str):
     """Return the body of a reply that is exactly one <tag>...</tag> pair, else None.
@@ -290,47 +320,15 @@ def check_verification_gate() -> tuple[bool, str]:
     )
 
 
-def estimate_tokens(message: dict) -> int:
-    """Roughly estimate the prompt tokens of one message, including tool-call arguments."""
-    size = len(message.get("content") or "")
-    for call in message.get("tool_calls") or []:
-        function = call.get("function", {})
-        size += len(str(function.get("name", ""))) + len(str(function.get("arguments", "")))
-    return size // CHARS_PER_TOKEN + 4
-
-
-def split_history(messages: list[dict], reserve_tokens: int = 0) -> tuple[list[dict], list[dict]]:
+def split_history(messages: list[dict], reserve_tokens: int = 0,
+                  budget: ContextBudget | None = None) -> tuple[list[dict], list[dict]]:
     """Return (kept, dropped): system + task + the newest messages within the limits, and what was cut.
 
     The newest message and its assistant tool call are always kept, and the window never starts
     on a 'tool' result, so an oversized newest exchange can still exceed the budget.
-    `reserve_tokens` is budget set aside for text added to the prompt later.
+    `reserve_tokens` (estimate units) is set aside for tool schemas and text added to the prompt later.
     """
-    head, rest = messages[:2], messages[2:]
-    start = max(0, len(rest) - MAX_HISTORY_MESSAGES) if MAX_HISTORY_MESSAGES > 0 else 0
-    if MAX_CONTEXT_TOKENS > 0 and rest:
-        budget = MAX_CONTEXT_TOKENS - reserve_tokens - sum(estimate_tokens(m) for m in head)
-        start = token_window_start(rest, start, budget)
-    start = tool_exchange_start(rest, start)
-    return head + rest[start:], rest[:start]
-
-
-def token_window_start(rest: list[dict], start: int, budget: int) -> int:
-    """First index at or after start whose newer messages fit budget; the newest is always kept."""
-    window_start = len(rest)
-    for index in range(len(rest) - 1, start - 1, -1):
-        budget -= estimate_tokens(rest[index])
-        if budget < 0 and window_start < len(rest):
-            break
-        window_start = index
-    return window_start
-
-
-def tool_exchange_start(rest: list[dict], start: int) -> int:
-    """Move start back so the window includes the assistant call that a leading 'tool' result answers."""
-    while 0 < start < len(rest) and rest[start].get("role") == "tool":
-        start -= 1
-    return start
+    return (budget or ContextBudget(MAX_CONTEXT_TOKENS)).window(messages, reserve_tokens, MAX_HISTORY_MESSAGES)
 
 
 def excerpt(text: str, limit: int = SUMMARY_LINE_CHARS) -> str:
@@ -359,6 +357,8 @@ def action_label(name: str, arguments) -> str:
         return f"invalid {excerpt(str(name), 40)} call"
     if name == "run_bash":
         return "$ " + excerpt(args["command"], 160)
+    if name == "update_notes":
+        return "update_notes: " + excerpt(args["notes"], 60)
     return "finish_task (rejected by verification): " + excerpt(args["summary"], 60)
 
 
@@ -413,8 +413,11 @@ class HistoryNotes:
         self.omitted = 0
         self.pending: list = []
 
-    def add_dropped(self, dropped: list[dict]) -> None:
-        self.add(digest_messages(dropped, self.pending))
+    def add_dropped(self, dropped: list[dict]) -> list[str]:
+        """Record the trimmed-away exchanges; return their new lines."""
+        lines = digest_messages(dropped, self.pending)
+        self.add(lines)
+        return lines
 
     def add(self, lines: list[str]) -> None:
         self.lines.extend(lines)
@@ -450,12 +453,38 @@ def newest_lines(lines: list[str], room: int) -> list[str]:
     return kept
 
 
-def with_notes(messages: list[dict], notes: HistoryNotes) -> list[dict]:
-    """Prompt view: the same messages with the condensed record appended to the task message."""
-    summary = notes.render()
-    if not summary:
+NOTEPAD_HEADER = "Your investigation notes (written by you with update_notes; each call replaces them)"
+
+
+class Notepad:
+    """The model's own notes, kept in the task message outside the sliding window."""
+
+    def __init__(self):
+        self.text = ""
+
+    def update(self, text: str) -> str:
+        self.text = text.strip()
+        return f"Notes saved ({len(self.text)} characters). They stay in your task message; update them as you learn more."
+
+    def render(self) -> str:
+        return f"{NOTEPAD_HEADER}:\n{self.text}" if self.text else ""
+
+
+def notes_reserve() -> int:
+    """Estimate units set aside for the text with_notes adds to the task message."""
+    chars = MAX_SUMMARY_CHARS + 2 if MAX_SUMMARY_CHARS > 0 else 0
+    if notes_enabled():
+        chars += MODEL_NOTES_CHARS + len(NOTEPAD_HEADER) + 4
+    return chars // CHARS_PER_TOKEN
+
+
+def with_notes(messages: list[dict], notes: HistoryNotes, notepad: Notepad | None = None) -> list[dict]:
+    """Prompt view: the same messages with the model's notes and the condensed record appended
+    to the task message."""
+    sections = [text for text in (notepad.render() if notepad else "", notes.render()) if text]
+    if not sections:
         return messages
-    task = dict(messages[1], content=f"{messages[1]['content']}\n\n{summary}")
+    task = dict(messages[1], content="\n\n".join([messages[1]["content"], *sections]))
     return [messages[0], task] + messages[2:]
 
 
@@ -490,6 +519,7 @@ def append_merged(flat: list[dict], role: str, text: str) -> None:
 
 FALLBACK_INSTRUCTION = ("If you need to run another command, wrap it in <bash>...</bash>. "
                         "If the task is complete, wrap your final summary in <done>...</done>.")
+NOTES_INSTRUCTION = " To replace your notes, wrap them in <notes>...</notes>."
 
 
 def flatten_messages_for_fallback(messages: list[dict]) -> list[dict]:
@@ -497,35 +527,45 @@ def flatten_messages_for_fallback(messages: list[dict]) -> list[dict]:
     flat: list[dict] = []
     for turn in filter(None, map(fallback_turn, messages)):
         append_merged(flat, *turn)
-    append_merged(flat, "user", FALLBACK_INSTRUCTION)
+    append_merged(flat, "user", FALLBACK_INSTRUCTION + (NOTES_INSTRUCTION if notes_enabled() else ""))
     return flat
 
 
-def call_llm_resilient(client: OpenAI, model: str, messages: list[dict]):
+class Reply(NamedTuple):
+    """One inference result: the message (None on failure), whether it came from the tool-free
+    text fallback, and the server's usage.prompt_tokens when reported."""
+    message: object
+    fallback: bool
+    prompt_tokens: int | None = None
+
+
+def call_llm_resilient(client: OpenAI, model: str, messages: list[dict]) -> Reply:
     """
     Try calling the inference server with native tools first.
     If a server's peg-native parser (such as LM Studio) throws a 400/500 error,
     automatically fall back to tool-free completion with bounded retries.
+    A prompt larger than the server's context raises ContextOverflow.
     """
     try:
         response = client.chat.completions.create(
             model=model,
             messages=messages,
-            tools=TOOLS,
+            tools=active_tools(),
             tool_choice="auto",
         )
-        return first_message(response), False
+        return Reply(first_message(response), False, prompt_tokens(response))
     except Exception as exc:
-        err_detail = getattr(getattr(exc, "response", None), "text", str(exc))
+        raise_overflow(exc)
+        err_detail = error_detail(exc)
         if "peg-native" not in err_detail.lower():
             print(f"[!] Inference API error: {err_detail[:200]}", file=sys.stderr)
-            return None, False
+            return Reply(None, False)
         print(f"    [info] Native tool parser error ({err_detail[:120]}...); falling back to text mode.")
         return call_llm_text(client, model, messages)
 
 
-def call_llm_text(client: OpenAI, model: str, messages: list[dict]):
-    """Tool-free completion with bounded retries; a timeout ends the retries at once."""
+def call_llm_text(client: OpenAI, model: str, messages: list[dict]) -> Reply:
+    """Tool-free completion with bounded retries; a timeout or context overflow ends them at once."""
     fallback_msgs = flatten_messages_for_fallback(messages)
     for attempt in range(1, 4):
         try:
@@ -533,25 +573,27 @@ def call_llm_text(client: OpenAI, model: str, messages: list[dict]):
                 model=model,
                 messages=fallback_msgs,
             )
-            return first_message(response), True
+            return Reply(first_message(response), True, prompt_tokens(response))
         except Exception as retry_exc:
+            raise_overflow(retry_exc)
             if attempt == 3 or isinstance(retry_exc, TIMEOUT_ERRORS):
                 print(f"[!] Fallback API error: {retry_exc}", file=sys.stderr)
-                return None, True
+                return Reply(None, True)
             time.sleep(1.0 * attempt)
-    return None, True
+    return Reply(None, True)
 
 
 def resilient_inference():
     """call_llm_resilient that stays in text mode once a server needed the fallback."""
     text_only = False
 
-    def infer(client: OpenAI, model: str, messages: list[dict]):
+    def infer(client: OpenAI, model: str, messages: list[dict]) -> Reply:
         nonlocal text_only
         if text_only:
             return call_llm_text(client, model, messages)
-        msg, text_only = call_llm_resilient(client, model, messages)
-        return msg, text_only
+        reply = call_llm_resilient(client, model, messages)
+        text_only = reply.fallback
+        return reply
     return infer
 
 
@@ -563,14 +605,22 @@ def first_message(response):
     return choices[0].message
 
 
-ACTION_FIELDS = {"run_bash": "command", "finish_task": "summary"}
+ACTION_FIELDS = {"run_bash": "command", "finish_task": "summary", "update_notes": "notes"}
+
+
+def offered(name) -> bool:
+    """Whether name is an action the model was offered (update_notes only when enabled)."""
+    return name in ACTION_FIELDS and (name != "update_notes" or notes_enabled())
 
 
 def validate_action(name: str, arguments: str) -> dict:
     """Validate untrusted tool arguments before dispatch."""
-    if name not in ACTION_FIELDS:
+    if not offered(name):
         raise ValueError(f"Unknown tool: {bounded(str(name), 100)!r}")
-    return require_only_field(parse_arguments(arguments), ACTION_FIELDS[name])
+    args = require_only_field(parse_arguments(arguments), ACTION_FIELDS[name])
+    if name == "update_notes" and len(args["notes"].strip()) > MODEL_NOTES_CHARS:
+        raise ValueError(f"notes exceed {MODEL_NOTES_CHARS} characters; shorten them")
+    return args
 
 
 def parse_arguments(arguments: str):
@@ -593,20 +643,26 @@ class LoopOptions:
     """Callbacks and step limit for one agent loop; None selects the in-container default.
 
     execute(command) -> (code, output) runs a command, verify() -> (passed, output) checks a
-    completion, infer(client, model, messages) -> (message, fallback) queries the model,
-    and steps <= 0 means no step limit.
+    completion, infer(client, model, messages) -> Reply queries the model (raising
+    ContextOverflow for an over-long prompt), record(event) receives the loop's context and
+    history events, text_actions says that infer sends no tool schemas, and steps <= 0 means
+    no step limit.
     """
     execute: Callable | None = None
     verify: Callable | None = None
     infer: Callable | None = None
     steps: int | None = None
+    record: Callable | None = None
+    notepad: Notepad | None = None
+    text_actions: bool = False
 
     def resolved(self) -> "LoopOptions":
-        # Looked up at call time, so each loop gets fresh inference state.
+        # Looked up at call time, so each loop gets fresh inference state and notes.
         return replace(self, execute=self.execute or execute_bash,
                        verify=self.verify or check_verification_gate,
                        infer=self.infer or resilient_inference(),
-                       steps=MAX_ITERATIONS if self.steps is None else self.steps)
+                       steps=MAX_ITERATIONS if self.steps is None else self.steps,
+                       record=self.record or (lambda _event: None), notepad=Notepad())
 
 
 def dispatch(name: str, args: dict, options: LoopOptions) -> tuple[bool, str]:
@@ -614,6 +670,8 @@ def dispatch(name: str, args: dict, options: LoopOptions) -> tuple[bool, str]:
     if name == "run_bash":
         _, output = options.execute(args["command"])
         return False, output
+    if name == "update_notes":
+        return False, options.notepad.update(args["notes"])
     passed, output = options.verify()
     if passed:
         print(f"\n[Task Complete]: {args['summary']}")
@@ -659,15 +717,23 @@ def handle_tool_calls(content: str, calls, messages: list[dict], options: LoopOp
 def parse_text_action(content: str) -> tuple[str, dict] | None:
     """Return a validated (name, args) for a reply that is exactly one action tag, else None."""
     text = content.strip()
-    for tag, name, field in (("bash", "run_bash", "command"), ("done", "finish_task", "summary")):
+    tags = text_action_tags()
+    markers = [marker for tag, _, _ in tags for marker in (f"<{tag}>", f"</{tag}>")]
+    for tag, name, field in tags:
         body = text_action_body(text, tag)
         if body is None:
             continue
         value = body.strip()
-        if any(t in value.lower() for t in ("<bash>", "</bash>", "<done>", "</done>")):
+        if any(marker in value.lower() for marker in markers):
             raise ValueError("Multiple or nested actions are not supported")
         return name, validate_action(name, json.dumps({field: value}))
     return None
+
+
+def text_action_tags() -> list[tuple[str, str, str]]:
+    """(tag, action, field) for each text action; <notes> only while the notes tool is enabled."""
+    tags = [("bash", "run_bash", "command"), ("done", "finish_task", "summary")]
+    return tags + [("notes", "update_notes", "notes")] if notes_enabled() else tags
 
 
 def handle_text_action(content: str, messages: list[dict], options: LoopOptions) -> bool:
@@ -675,7 +741,8 @@ def handle_text_action(content: str, messages: list[dict], options: LoopOptions)
     # Only a complete, single tag is an action. Prose, fences and reasoning
     # are never interpreted as commands or implicit success.
     messages.append({"role": "assistant", "content": bounded(content)})
-    output = "Use one explicit run_bash/finish_task call or one <bash>/<done> action."
+    output = ("Use one explicit run_bash/finish_task call or one <bash>/<done> action."
+              + (" <notes> replaces your notes." if notes_enabled() else ""))
     try:
         action = parse_text_action(content)
         if action is not None:
@@ -697,25 +764,87 @@ def take_turn(msg, messages: list[dict], options: LoopOptions) -> bool:
     return handle_text_action(content, messages, options)
 
 
+class Conversation:
+    """One loop's transcript and what lives outside its window: the condensed record of
+    trimmed steps, the model's notes, and the calibrated token budget."""
+
+    def __init__(self, task: str, options: LoopOptions):
+        self.messages = [{"role": "system", "content": system_prompt()}, {"role": "user", "content": task}]
+        self.notes = HistoryNotes()
+        self.options = options
+        self.notepad = options.notepad
+        self.record = options.record
+        self.budget = ContextBudget(MAX_CONTEXT_TOKENS)
+        self.native = not options.text_actions  # schemas are sent until the text fallback takes over
+
+    def schemas(self) -> int:
+        return schema_tokens(active_tools()) if self.native else 0
+
+    def reserve(self) -> int:
+        return notes_reserve() + self.schemas()
+
+    def trim(self, step: int) -> None:
+        self.messages, dropped = split_history(self.messages, self.reserve(), self.budget)
+        lines = self.notes.add_dropped(dropped)
+        if lines:
+            self.record({"kind": "condensed", "step": step, "lines": lines})
+
+    def can_shrink(self) -> bool:
+        return len(split_history(self.messages, self.reserve(), self.budget)[0]) < len(self.messages)
+
+    def prompt(self) -> list[dict]:
+        return with_notes(self.messages, self.notes, self.notepad)
+
+    def infer(self, client: OpenAI, model: str, step: int) -> Reply:
+        """Query the model with the trimmed prompt, trimming further and retrying while the server
+        reports that the prompt exceeds its context; raise ContextOverflow when nothing is left to trim."""
+        for attempt in itertools.count():
+            self.trim(step)
+            prompt, schemas = self.prompt(), self.schemas()
+            expected = self.budget.expect(prompt, schemas)  # before this reply measures the prompt
+            try:
+                reply = self.options.infer(client, model, prompt)
+                sent = 0 if reply.fallback else schemas  # a fallback request carried no tool schemas
+                overflow = self.budget.observe(prompt, sent, reply.prompt_tokens) if reply.message else None
+            except ContextOverflow as exc:
+                overflow = exc
+            if overflow is None:
+                self.record({"kind": "context", "step": step, "messages": len(self.messages), "tools": self.native,
+                             "estimated_prompt_tokens": expected, "prompt_tokens": reply.prompt_tokens,
+                             "limit": self.budget.limit})
+                self.native = self.native and not reply.fallback
+                return reply
+            event = self.budget.shrink(overflow, prompt, schemas)
+            print(f"[!] Prompt exceeded the server's context ({overflow}); trimming to {event['limit']} tokens.")
+            self.record({"kind": "context_overflow", "step": step, **event})
+            if attempt == OVERFLOW_RETRIES or not self.can_shrink():
+                raise overflow.unresolved()
+
+    def snapshot(self) -> dict:
+        return {"kind": "history", "condensed": list(self.notes.lines), "omitted": self.notes.omitted,
+                "record": self.notes.render(), "model_notes": self.notepad.text, **self.budget.state()}
+
+
 def run_agent_loop(client: OpenAI, model: str, task: str, options: LoopOptions | None = None) -> Outcome:
-    """Dispatch explicit actions; completion is a verified, explicit outcome."""
+    """Dispatch explicit actions; completion is a verified, explicit outcome.
+
+    Raises ContextOverflow when the prompt cannot be trimmed to fit the server's context.
+    """
     options = (options or LoopOptions()).resolved()
-    messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": task}]
+    state = Conversation(task, options)
     step_numbers = itertools.count(1) if options.steps <= 0 else range(1, options.steps + 1)
-    notes = HistoryNotes()
-    reserve = (MAX_SUMMARY_CHARS + 2) // CHARS_PER_TOKEN if MAX_SUMMARY_CHARS > 0 else 0
-    for step in step_numbers:
-        messages, dropped = split_history(messages, reserve)
-        notes.add_dropped(dropped)
-        print(f"\n--- Step {step} (Model: {model}) ---")
-        msg, _ = options.infer(client, model, with_notes(messages, notes))
-        if msg is None:
-            return Outcome.FAILED
-        if take_turn(msg, messages, options):
-            return Outcome.COMPLETED
-    print(f"[!] Reached maximum iterations ({options.steps}).")
-    return Outcome.EXHAUSTED
+    try:
+        for step in step_numbers:
+            print(f"\n--- Step {step} (Model: {model}) ---")
+            msg = state.infer(client, model, step).message
+            if msg is None:
+                return Outcome.FAILED
+            if take_turn(msg, state.messages, options):
+                return Outcome.COMPLETED
+        print(f"[!] Reached maximum iterations ({options.steps}).")
+        return Outcome.EXHAUSTED
+    finally:
+        options.record(state.snapshot())
 
 
 def main() -> int:
@@ -736,6 +865,9 @@ def run_recovered(client: OpenAI, model: str, task: str) -> Outcome:
     """Run one task, reporting unexpected harness errors as a failed outcome."""
     try:
         return run_agent_loop(client, model, task)
+    except ContextOverflow as exc:
+        print(f"\n[!] {exc}", file=sys.stderr)
+        return Outcome.FAILED
     except Exception as exc:
         print(f"\n[!] Unexpected error in task loop (recovered): {exc}", file=sys.stderr)
         return Outcome.FAILED

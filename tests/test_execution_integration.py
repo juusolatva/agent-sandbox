@@ -103,13 +103,16 @@ class DockerBoundaryTests(unittest.TestCase):
             "agent.execute_bash(\"setsid sh -c 'sleep 2; touch /tmp/timeout' >/dev/null 2>&1 & sleep 5\")\n"
             "time.sleep(3)\n"
             "print('MARKERS', os.path.exists('/tmp/normal'), os.path.exists('/tmp/timeout'))\n")
-        agent_py = Path(__file__).resolve().parents[1] / 'agent.py'
+        root = Path(__file__).resolve().parents[1]
+        # Compose mounts the loop's modules the same way (docker-compose.prepared.yml).
+        mounts = [arg for name in ('agent.py', 'context_budget.py')
+                  for arg in ('--mount', f'type=bind,src={root / name},dst=/opt/sandbox/{name},readonly')]
         results = {}
         for reap in ('0', '1'):  # '0' proves the markers would appear without the sweep.
             result = subprocess.run(
                 ['docker', 'run', '--rm', '--init', '--network', 'none', '--read-only',
                  '--tmpfs', '/tmp:rw,exec', '--log-driver', 'none',
-                 '--mount', f'type=bind,src={agent_py},dst=/opt/sandbox/agent.py,readonly',
+                 *mounts,
                  '--env', f'SANDBOX_REAP_STRAYS={reap}', '--env', 'WORKSPACE=/tmp',
                  '--entrypoint', 'python3', self.record['image'], '-c', script],
                 capture_output=True, text=True, timeout=60)

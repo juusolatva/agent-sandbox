@@ -33,6 +33,12 @@ Preparation and advisory downloads deliberately use networking. Investigation,
 verification, replay, and lockfile extraction are intended to run offline.
 The controller contacts the operator-selected inference service and sends it
 task and project-derived content. Model responses remain untrusted.
+Server-reported token counts and error bodies are untrusted too: they can only
+shrink the prompt window (counts must be positive integers, the token scale is
+clamped, and the limit never rises above `MAX_CONTEXT_TOKENS`), so a lying
+server can degrade or stop its own run but not widen what the model sees.
+Model notes (`update_notes`) are model output returned to the same model; the
+harness stores them as evidence and never interprets them.
 
 ## Security Invariants
 
