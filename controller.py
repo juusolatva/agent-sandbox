@@ -16,12 +16,13 @@ import agent
 from context_budget import RESPONSE_RESERVE_TOKENS
 import inference
 from investigation import RepetitionGuard, Stalled
+from server_context import ContextProbe
 from execution import Capture, Worker, transfer, verify
 
 MAX_RESPONSE_TOKENS = RESPONSE_RESERVE_TOKENS  # overflow recovery keeps this room for the reply
 # Host code whose bytes decide how a run behaves; recorded as result.json's runtime_hash.
-RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'context_budget.py', 'inference.py', 'investigation.py',
-                 'campaign.py', 'sandbox.py', 'docker/transfer.py')
+RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'context_budget.py', 'sandbox_shell.py', 'inference.py',
+                 'investigation.py', 'server_context.py', 'campaign.py', 'sandbox.py', 'docker/transfer.py')
 
 
 def connect(base_url=None, model=None, timeout=120):
@@ -163,6 +164,7 @@ class RunSession:
         self.text_actions = text_actions
         self.repetition = RepetitionGuard()
         self.before = None
+        self.probe = None
 
     def execute(self, command):
         # Compare the complete output stream, not the truncated text shown to the model.
@@ -208,6 +210,13 @@ class RunSession:
             raise
         return agent.Reply(agent.first_message(response), True, agent.prompt_tokens(response))
 
+    def context(self):
+        """The model's loaded context length, as the server reports it (LM Studio, Ollama)."""
+        tokens = self.probe.context()
+        if tokens:
+            self.result.update(server=self.probe.server, server_context_tokens=tokens)
+        return tokens
+
     def loop_event(self, event):
         """Loop events go to events.jsonl; the final history state becomes history.json."""
         if event.get('kind') == 'history':
@@ -223,8 +232,10 @@ class RunSession:
         """Run the agent loop with logs captured, always retaining the candidate snapshot."""
         with (self.evidence.path / 'controller.log').open('w') as log, \
                 contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            self.probe = ContextProbe(client, model, self.deadline)
             options = agent.LoopOptions(execute=self.execute, verify=self.gate, infer=self.infer, steps=steps,
-                                        record=self.loop_event, text_actions=self.text_actions)
+                                        record=self.loop_event, text_actions=self.text_actions,
+                                        context=self.context)
             try:
                 outcome = agent.run_agent_loop(client, model, task, options)
             except BaseException:
@@ -280,7 +291,7 @@ def initial_result(record, request, command_timeout):
             'max_response_bytes': inference.MAX_RESPONSE_BYTES,
             'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
             'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'model_notes_chars': agent.MODEL_NOTES_CHARS,
-            'commands': 0, 'text_actions_fallback': False,
+            'commands': 0, 'text_actions_fallback': False, 'server': None, 'server_context_tokens': None,
             'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
             'verification_hash': record['verification_hash'], 'task': request.task, 'steps': request.steps,
             'timeout': request.timeout, 'text_actions': request.text_actions,

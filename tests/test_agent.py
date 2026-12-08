@@ -103,7 +103,7 @@ class AgentTests(unittest.TestCase):
                 if pid in killed:
                     raise ProcessLookupError
                 killed.append(pid)
-            agent.reap_strays(proc, kill, self_pid=7)
+            agent.sandbox_shell.reap_strays(proc, kill, self_pid=7)
         self.assertEqual(sorted(killed), [9, 12])
 
     def test_failed_verification_exhausts(self):
@@ -180,18 +180,18 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(['tools' in call.kwargs for call in calls], [True, False, False])
 
     def test_output_flood_is_drained_and_bounded(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(agent, 'WORKSPACE', directory), \
+        with tempfile.TemporaryDirectory() as directory, patch.object(agent.sandbox_shell, 'WORKSPACE', directory), \
              contextlib.redirect_stdout(io.StringIO()):
             code, output = agent.execute_bash("python3 -c 'import os; os.write(1, b\"x\" * 2000000)' ")
         self.assertEqual(code, 0)
-        self.assertLess(len(output), agent.MAX_OUTPUT_CHARS + 100)
+        self.assertLess(len(output), agent.sandbox_shell.MAX_OUTPUT_CHARS + 100)
         self.assertIn('truncated', output)
 
     def test_timeout_cleans_up_child(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / 'survivor'
             child = f'import time; from pathlib import Path; time.sleep(.5); Path({str(marker)!r}).touch()'
-            with patch.object(agent, 'WORKSPACE', directory), patch.object(agent, 'COMMAND_TIMEOUT', .1), \
+            with patch.object(agent.sandbox_shell, 'WORKSPACE', directory), patch.object(agent, 'COMMAND_TIMEOUT', .1), \
                  contextlib.redirect_stdout(io.StringIO()):
                 code, _ = agent.execute_bash(f'python3 -c {shlex.quote(child)} & wait')
             time.sleep(.7)

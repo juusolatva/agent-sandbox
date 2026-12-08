@@ -313,7 +313,7 @@ class ControllerRunTests(unittest.TestCase):
     record = {'image': 'sha256:fixture', 'source_hash': 's', 'verification_hash': 'v',
               'config': {'timeout': 450, 'verification': {'source': 'checks', 'command': 'true'}}}
 
-    def run_controller(self, responses, broken_after=None, **kwargs):
+    def run_controller(self, responses, broken_after=None, server_get=None, **kwargs):
         from unittest.mock import Mock
         import types
         workers = []
@@ -324,6 +324,7 @@ class ControllerRunTests(unittest.TestCase):
         client = self.client = Mock()
         client.with_options.return_value = client
         client.chat.completions.create.side_effect = responses
+        client.get.side_effect = server_get or (lambda url, **_: {})  # a server that reveals nothing
         kwargs.setdefault('text_actions', True)
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(controller, 'Worker', side_effect=make_worker), \
@@ -411,6 +412,23 @@ class ControllerRunTests(unittest.TestCase):
         self.assertEqual([event['prompt_tokens'] for event in assistant], [120, 160])
         self.assertEqual(self.history['kind'], 'history')
         self.assertEqual((self.history['condensed'], self.history['model_notes']), ([], ''))
+
+    def test_the_servers_loaded_context_lowers_the_limit(self):
+        def server_get(url, **_):
+            if url.endswith('/api/v0/models'):
+                return {'data': [{'id': 'm', 'state': 'loaded', 'loaded_context_length': 4096}]}
+            raise LookupError('404')
+        code, result, _, _ = self.run_controller([self.reply('<done>x</done>')], server_get=server_get)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['server'], result['server_context_tokens']), ('lmstudio', 4096))
+        learned = [event for event in self.events if event.get('kind') == 'context_length']
+        self.assertEqual([(event['context_tokens'], event['limit']) for event in learned], [(4096, 3072)])
+        self.assertEqual(self.history['context_limit'], 3072)
+
+    def test_a_server_without_context_reports_records_none(self):
+        code, result, _, _ = self.run_controller([self.reply('<done>x</done>')])
+        self.assertEqual(code, 0)
+        self.assertEqual((result['server'], result['server_context_tokens']), (None, None))
 
     def test_context_overflow_stops_the_run_with_its_reason(self):
         overflow = ValueError('request (9000 tokens) exceeds the available context size (4096 tokens)')

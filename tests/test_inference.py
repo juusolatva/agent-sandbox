@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import controller
 import inference
+import server_context
 
 
 class BudgetTests(unittest.TestCase):
@@ -72,6 +73,8 @@ COMPLETION = json.dumps({
                  'message': {'role': 'assistant', 'content': '<done>ok</done>'}}]}).encode()
 MODELS = json.dumps({'object': 'list', 'data': [{'id': 'm', 'object': 'model', 'created': 0,
                                                   'owned_by': 'x'}]}).encode()
+LM_STUDIO_MODELS = json.dumps({'object': 'list', 'data': [{'id': 'm', 'object': 'model', 'state': 'loaded',
+                                                            'loaded_context_length': 4096}]}).encode()
 
 
 TRICKLE_SECONDS = 10
@@ -131,7 +134,10 @@ class FakeInferenceHandler(socketserver.StreamRequestHandler):
                   b'Content-Length: %d\r\n\r\n' % len(body) + body)
 
     def ok(self, request_line):
-        self.reply(MODELS if ' /v1/models' in request_line else COMPLETION)
+        if ' /api/v0/models' in request_line:
+            self.reply(LM_STUDIO_MODELS)
+        else:
+            self.reply(MODELS if ' /v1/models' in request_line else COMPLETION)
 
     def trickle_body(self, _request_line):
         # Each byte arrives well inside the SDK's per-read timeout; after TRICKLE_SECONDS the
@@ -309,6 +315,16 @@ class BoundedTransportTests(SupportedSdkTestCase):
         with self.assertRaises(Exception) as caught:
             client.models.list()
         self.assertIn('NoBudget', inference.describe(caught.exception))
+
+    def test_context_probe_goes_through_the_bounded_transport(self):
+        server = self.serve('ok')
+        client = self.connected(server)
+        probe = server_context.ContextProbe(client, 'm', time.monotonic() + 30)
+        self.assertEqual(probe.context(), 4096)
+        self.assertEqual(server.requests[-1][0], 'GET /api/v0/models HTTP/1.1')
+        small = server_context.ContextProbe(client, 'm', time.monotonic() + 30)
+        with patch.object(server_context, 'PROBE_BYTES', 100):
+            self.assertIsNone(small.context())  # cut off at the probe's byte cap, not decoded
 
     def test_redirects_are_not_followed(self):
         client = self.connected(self.serve('ok'))

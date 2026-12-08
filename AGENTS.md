@@ -22,13 +22,19 @@ server (such as LM Studio, Ollama, llama.cpp, or vLLM). It supports C/C++
 - `context_budget.py`: Prompt-token accounting calibrated by the server's
   `usage.prompt_tokens` (`ContextBudget`), and parsing of context-overflow errors
   (`ContextOverflow`). Standard library only; Compose mounts it next to `agent.py`.
+- `server_context.py`: Host-controller probe of the model's loaded context
+  length (LM Studio `/api/v0/models`, Ollama `/api/ps`) through the bounded
+  transport; it only lowers the prompt limit.
 - `execution.py`: Disposable `--network none` worker and read-only verifier
   containers (`Worker`, `verify`, `bounded_process`).
 - `agent.py`: Action parsing/validation (`run_bash`, `finish_task`, `<bash>`,
   `<done>`), bounded history trimming with server-calibrated token accounting
-  (`ContextBudget`, overflow and silent-truncation recovery), condensed
-  trimmed-step record, opt-in model notes (`update_notes`), and
-  legacy Compose container loop.
+  (`ContextBudget`, overflow and silent-truncation recovery, shortening an
+  oversized newest result), condensed trimmed-step record, opt-in model notes
+  (`update_notes`), and legacy Compose container loop.
+- `sandbox_shell.py`: The legacy loop's in-container command execution (bounded
+  output, timeout, process-group cleanup, `SANDBOX_REAP_STRAYS` sweep).
+  Standard library only; Compose mounts it next to `agent.py`.
 - `campaign.py` & `investigation.py`: Persistent target queue, locking, stall and
   repeated-command detection, untrusted finding proposal import, operator
   review, and fresh-worker reproducer replay.
@@ -143,12 +149,14 @@ and only stop when it passes.
 
 The items below are proposed future work and are **not** implemented yet:
 
-1. **Exact pre-request token counts:**
+1. **Exact pre-request token counts (llama.cpp, vLLM):**
    Token accounting is calibrated after the fact from `usage.prompt_tokens`
-   (Ollama and LM Studio have no tokenize endpoint). Where a server offers one,
-   count before sending: llama.cpp `/apply-template` + `/tokenize`, vLLM
-   `/tokenize` with messages and tools. Also consider trimming an oversized
-   newest tool result instead of stopping with `context_overflow`.
+   (Ollama and LM Studio have no tokenize endpoint; the loaded context length
+   is already read from them). Where a server offers one, count before
+   sending: llama.cpp `/apply-template` + `/tokenize` (and `/props` for
+   `n_ctx`), vLLM `/tokenize` with messages and tools (and `max_model_len`).
+   Low priority while the operator's servers are Ollama and LM Studio; a router
+   in front of them exposes only `/v1`, where none of this is available.
 2. **Real-project evaluation of condensed history and model notes:**
    Benchmark `MAX_SUMMARY_CHARS=3000` vs `MAX_SUMMARY_CHARS=0`, and
    `MODEL_NOTES_CHARS=0` vs a positive cap, in controlled A/B runs on 5k–30k LOC

@@ -37,6 +37,11 @@ Server-reported token counts and error bodies are untrusted too: they can only
 shrink the prompt window (counts must be positive integers, the token scale is
 clamped, and the limit never rises above `MAX_CONTEXT_TOKENS`), so a lying
 server can degrade or stop its own run but not widen what the model sees.
+The controller also reads the model's loaded context length from the same
+inference host (`GET /api/v0/models`, `GET /api/ps`; 5 seconds and 1 MiB per
+request and 15 seconds per run, through the bounded transport); the replies are
+equally untrusted, can only lower the limit, and a failed or malformed one
+changes nothing.
 Model notes (`update_notes`) are model output returned to the same model; the
 harness stores them as evidence and never interprets them. They can carry text
 injected by project content, and they outlast the window that held it, so
