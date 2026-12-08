@@ -55,7 +55,7 @@ MODEL_ENV = os.environ.get("LLM_MODEL", "").strip()
 MAX_ITERATIONS = env_number("MAX_ITERATIONS", 20)  # 0 = infinite steps
 MAX_HISTORY_MESSAGES = env_number("MAX_HISTORY_MESSAGES", 24)
 # Prompt-token budget, including tool schemas, calibrated with the server's reported usage;
-# 0 disables it until the server reports an overflow.
+# 0 leaves it unset until the server reports its loaded context length or an overflow.
 MAX_CONTEXT_TOKENS = env_number("MAX_CONTEXT_TOKENS", 12000)
 # Character cap for the condensed record of trimmed-away steps; 0 disables it.
 MAX_SUMMARY_CHARS = env_number("MAX_SUMMARY_CHARS", 3000)
@@ -648,6 +648,7 @@ class Conversation:
         self.record = options.record
         self.budget = ContextBudget(MAX_CONTEXT_TOKENS)
         self.native = not options.text_actions  # schemas are sent until the text fallback takes over
+        self.cut: tuple[dict, str] | None = None  # (shortened newest result, its original text)
 
     def schemas(self) -> int:
         return schema_tokens(active_tools()) if self.native else 0
@@ -672,8 +673,14 @@ class Conversation:
         excess = self.budget.excess(self.prompt(), self.schemas())
         if excess <= 0 or newest.get("role") not in ("tool", "user"):
             return None
-        tokens = max(1, self.budget.tokens(newest))
-        return shorten(newest.get("content") or "", (tokens - excess) / tokens)
+        tokens, original = max(1, self.budget.tokens(newest)), self.original(newest)
+        keep = len(newest.get("content") or "") * (tokens - excess) / tokens
+        return shorten(original, keep / max(1, len(original)))
+
+    def original(self, message: dict) -> str:
+        """The full text of a result, also once it was shortened (later cuts start from it, so
+        the marker counts every removed character)."""
+        return self.cut[1] if self.cut and self.cut[0] is message else message.get("content") or ""
 
     def fit(self, step: int) -> None:
         """Trim the window to the limit, then shorten the newest result if it alone is too large
@@ -681,9 +688,11 @@ class Conversation:
         self.trim(step)
         shortened = self.shortened_result()
         if shortened is not None:
-            chars = len(self.messages[-1].get("content") or "")
+            original = self.original(self.messages[-1])
             self.messages[-1] = dict(self.messages[-1], content=shortened)  # a new message: measured afresh
-            self.record({"kind": "result_shortened", "step": step, "chars": chars, "kept_chars": len(shortened)})
+            self.cut = (self.messages[-1], original)
+            self.record({"kind": "result_shortened", "step": step, "chars": len(original),
+                         "kept_chars": len(shortened)})
 
     def learn_context(self, step: int) -> None:
         """Lower the limit to the server's loaded context once the server reports it."""

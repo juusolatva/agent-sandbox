@@ -37,24 +37,26 @@ def probe(replies, model, deadline=None, **kwargs):
 class ParsingTests(unittest.TestCase):
     def test_lm_studio_reports_the_loaded_context_only(self):
         self.assertEqual(server_context.lm_studio_context(LM_STUDIO, 'flint@iq3_xxs'), 32768)
-        self.assertIsNone(server_context.lm_studio_context(LM_STUDIO, 'qwen/qwen3.5-9b'))  # not loaded yet
-        self.assertIsNone(server_context.lm_studio_context(LM_STUDIO, 'missing'))
+        self.assertEqual(server_context.lm_studio_context(LM_STUDIO, 'qwen/qwen3.5-9b'), 0)  # not loaded yet
+        self.assertEqual(server_context.lm_studio_context(LM_STUDIO, 'missing'), 0)
+        self.assertIsNone(server_context.lm_studio_context(LM_STUDIO_UNKNOWN, 'flint@iq3_xxs'))  # not LM Studio
 
     def test_ollama_matches_the_model_name_with_or_without_its_tag(self):
         self.assertEqual(server_context.ollama_context(OLLAMA, 'qwen3:4b'), 8192)
         tagged = {'models': [dict(OLLAMA['models'][0], name='qwen3:latest', model='qwen3:latest')]}
         self.assertEqual(server_context.ollama_context(tagged, 'qwen3'), 8192)
-        self.assertIsNone(server_context.ollama_context({'models': []}, 'qwen3:4b'))
+        self.assertEqual(server_context.ollama_context({'models': []}, 'qwen3:4b'), 0)  # Ollama, nothing loaded
+        self.assertIsNone(server_context.ollama_context(LM_STUDIO_UNKNOWN, 'qwen3:4b'))
 
     def test_untrusted_replies_yield_nothing(self):
         for value in (True, 0, -5, 2 ** 31, '32768', 3.5, None):
             data = {'models': [{'name': 'm', 'context_length': value}]}
-            self.assertIsNone(server_context.ollama_context(data, 'm'), value)
+            self.assertEqual(server_context.ollama_context(data, 'm'), 0, value)
         unhashable = {'models': [{'name': ['m'], 'model': {'m': 1}, 'context_length': 8192}],
                       'data': [{'id': ['m'], 'state': 'loaded', 'loaded_context_length': 8192}]}
         for data in (LM_STUDIO_UNKNOWN, [], 'text', None, {'data': 'x'}, {'data': [1, 'x', None]}, unhashable):
-            self.assertIsNone(server_context.lm_studio_context(data, 'm'), data)
-            self.assertIsNone(server_context.ollama_context(data, 'm'), data)
+            self.assertFalse(server_context.lm_studio_context(data, 'm'), data)
+            self.assertFalse(server_context.ollama_context(data, 'm'), data)
 
     def test_server_root_drops_the_openai_path(self):
         for base, root in (('http://h:1234/v1', 'http://h:1234'), ('http://h:1234/v1/', 'http://h:1234'),
@@ -67,7 +69,8 @@ class ProbeTests(unittest.TestCase):
         context, client = probe({'/api/v0/models': LM_STUDIO, '/api/ps': LM_STUDIO_UNKNOWN}, 'flint@iq3_xxs')
         self.assertEqual(context.context(), 32768)
         self.assertEqual((context.server, context.context()), ('lmstudio', 32768))
-        self.assertEqual([url for url, _ in client.requests], ['http://inference.example:1234/api/v0/models'])
+        # Identified on the first request; each later step asks only LM Studio's endpoint.
+        self.assertEqual([url for url, _ in client.requests], ['http://inference.example:1234/api/v0/models'] * 2)
 
     def test_ollama_is_probed_again_until_the_model_is_loaded(self):
         replies = {'/api/ps': {'models': []}}
@@ -76,7 +79,34 @@ class ProbeTests(unittest.TestCase):
         replies['/api/ps'] = OLLAMA
         self.assertEqual(context.context(), 8192)
         self.assertEqual(context.server, 'ollama')
-        self.assertEqual(len(client.requests), 4)  # LM Studio's path 404s each time
+        paths = [url.split(':1234', 1)[1] for url, _ in client.requests]
+        self.assertEqual(paths, ['/api/v0/models', '/api/ps', '/api/ps'])  # identified as Ollama at once
+
+    def test_a_reload_with_a_smaller_context_is_followed(self):
+        replies = {'/api/ps': OLLAMA}
+        context, _ = probe(replies, 'qwen3:4b')
+        self.assertEqual(context.context(), 8192)
+        replies['/api/ps'] = {'models': [dict(OLLAMA['models'][0], context_length=4096)]}  # another client's num_ctx
+        self.assertEqual(context.context(), 4096)
+        replies['/api/ps'] = {'models': []}  # unloaded between steps: keep what was learned
+        self.assertEqual(context.context(), 4096)
+        replies['/api/ps'] = TimeoutError('slow')
+        self.assertEqual(context.context(), 4096)
+
+    def test_probing_shares_one_time_budget_per_run(self):
+        clock = [1000.0]
+
+        class SlowClient(FakeClient):
+            def get(self, url, cast_to, options):
+                clock[0] += options['timeout']  # every request stalls until its timeout
+                return super().get(url, cast_to, options)
+        client = SlowClient({'/api/ps': {'models': []}})
+        with patch.object(server_context.time, 'monotonic', lambda: clock[0]):
+            context = server_context.ContextProbe(client, 'm', clock[0] + 3600)
+            for _ in range(20):
+                context.context()
+        self.assertAlmostEqual(sum(timeout for _, timeout in client.requests), server_context.PROBE_BUDGET)
+        self.assertEqual(len(client.requests), server_context.PROBE_BUDGET // server_context.PROBE_SECONDS)
 
     def test_probes_are_bounded_for_servers_that_reveal_nothing(self):
         context, client = probe({}, 'm')  # a router or another server: every path 404s

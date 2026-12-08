@@ -135,8 +135,9 @@ class ContextBudget:
     measured keep theirs, and the remainder belongs to the messages sent for the first time
     (and the head: system prompt, task view, and tool schemas). Only content not yet sent is
     estimated, with estimate_tokens scaled by the largest recent ratio of measured tokens to
-    estimate. Overflow reports lower the limit; it never rises above the configured one
-    (agent.MAX_CONTEXT_TOKENS; 0 means none until the server reports an overflow).
+    estimate. The server's loaded context length and overflow reports lower the limit; it
+    never rises above the configured one (agent.MAX_CONTEXT_TOKENS; 0 means none until the
+    server reports its context length or an overflow).
     """
 
     def __init__(self, limit: int):
@@ -275,7 +276,9 @@ class ContextBudget:
         return self.lower(context - min(RESPONSE_RESERVE_TOKENS, context // 4))
 
     def lower(self, ceiling: int) -> bool:
-        """Lower the limit to ceiling (the limit never rises); return whether it changed."""
+        """Lower the limit to ceiling, at least 1 since 0 means no limit (the limit never
+        rises); return whether it changed."""
+        ceiling = max(1, ceiling)
         if 0 < self.limit <= ceiling:
             return False
         self.limit = ceiling

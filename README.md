@@ -518,15 +518,20 @@ SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
   `context_overflow`. When even the task plus the newest exchange (its result
   shortened as described below) do not fit, the run stops with
   `context_overflow`; load the model with a larger context (Ollama `num_ctx` or
-  `OLLAMA_CONTEXT_LENGTH`, LM Studio's context length). Before sending, the host
-  controller asks the server for the model's loaded context length (LM Studio's
-  `/api/v0/models`, Ollama's `/api/ps` once the first request has loaded the
-  model; up to 3 bounded probes) and lowers the limit to it, minus the same room
-  for the reply, so a prompt is trimmed before Ollama would silently truncate
-  it. Other servers, and routers that expose only `/v1`, report nothing and keep
-  `MAX_CONTEXT_TOKENS`. When the newest command result alone does not fit, it is
-  shortened to its start and end around a marker (keeping at least 400
-  characters) instead of the run stopping.
+  `OLLAMA_CONTEXT_LENGTH`, LM Studio's context length). Before each request, the
+  host controller asks the server for the model's loaded context length (LM
+  Studio's `/api/v0/models`, Ollama's `/api/ps` once the first request has
+  loaded the model and again after a reload, which another client asking for a
+  different context size triggers) and lowers the limit to it, minus the same
+  room for the reply, so a prompt is trimmed before Ollama would silently
+  truncate it. Until a reply identifies the server, each probe round tries both
+  endpoints, for at most 3 rounds; then one request per step goes to that
+  server's endpoint. Requests take at most 5 seconds and 1 MiB each and 15
+  seconds per run in total. Other servers, and routers that expose only `/v1`,
+  report nothing and keep `MAX_CONTEXT_TOKENS`. When the newest command result
+  alone does not fit, it is shortened to its start and end around a marker that
+  counts the removed characters (keeping at least 400; a deeper cut on a retry
+  starts again from the full result) instead of the run stopping.
 - **Model notes (`MODEL_NOTES_CHARS`, off by default):** A positive value adds
   an `update_notes` tool (and a `<notes>...</notes>` text action) whose text,
   up to that many characters, replaces the model's notes. The notes stay in the

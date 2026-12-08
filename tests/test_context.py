@@ -235,6 +235,13 @@ class BudgetTests(unittest.TestCase):
         removed = int(re.search(r'\[\.\.\. (\d+) characters removed', short).group(1))
         marker = context_budget.SHORTENED_MARKER.format(removed)
         self.assertEqual(len(short) - len(marker) + removed, len(text))  # the count is exact
+        for share in (0.09, 0.1, 0.5, 0.99):  # whatever is kept is at least MIN_RESULT_CHARS of the text
+            kept = context_budget.shorten(text, share)
+            if kept is not None:
+                body = kept.replace(context_budget.SHORTENED_MARKER.format(
+                    int(re.search(r'(\d+) characters removed', kept).group(1))), '')
+                self.assertGreaterEqual(len(body), context_budget.MIN_RESULT_CHARS, share)
+                self.assertTrue(text.startswith(body[:len(body) // 2]) and text.endswith(body[len(body) // 2:]))
         self.assertIsNone(context_budget.shorten(text, 0.05))  # fewer than MIN_RESULT_CHARS would remain
         self.assertIsNone(context_budget.shorten('', 1.0))
         self.assertIsNone(context_budget.shorten(text, -1.0))
@@ -409,11 +416,37 @@ class OverflowLoopTests(unittest.TestCase):
                 raise agent.ContextOverflow('refused', 9000, 4096)
             return agent.Reply(command(len(prompts)), False)
 
-        outcome, events = self.run_loop(infer, steps=2, output='w' * 20000)
+        outcome, events = self.run_loop(infer, steps=2, output='START ' + 'w' * 20000 + ' END')
         self.assertEqual(outcome, agent.Outcome.EXHAUSTED)
         self.assertEqual([e['kind'] for e in events if e['kind'] in ('context_overflow', 'result_shortened')],
                          ['context_overflow', 'result_shortened'])
-        self.assertLess(len(prompts[2][-1]['content']), 20000)
+        retried = prompts[2][-1]['content']
+        self.assertTrue(retried.startswith('Exit code: 0\ncmd1\nSTART') and retried.endswith(' END'))
+        self.assertGreaterEqual(len(retried), context_budget.MIN_RESULT_CHARS)
+        self.assertLess(len(retried), 20000)
+
+    def test_a_result_cut_twice_counts_every_removed_character(self):
+        prompts, original = [], 'Exit code: 0\nSTART ' + 'v' * 20000 + ' END'
+
+        def infer(client, model, messages):
+            prompts.append(list(messages))
+            if len(prompts) in (2, 3):  # refused twice: the second cut is deeper
+                raise agent.ContextOverflow('refused', 9000, 4096 if len(prompts) == 2 else 2600)
+            return agent.Reply(command(len(prompts)), False)
+
+        options = agent.LoopOptions(execute=lambda c: (0, original), verify=lambda: (False, ''), infer=infer,
+                                    steps=2, record=(events := []).append)
+        with patch.object(agent, 'MAX_HISTORY_MESSAGES', 100), patch.object(agent, 'MAX_CONTEXT_TOKENS', 0), \
+             contextlib.redirect_stdout(io.StringIO()):
+            agent.run_agent_loop(None, 'fake', 'Investigate', options)
+        cuts = [event for event in events if event['kind'] == 'result_shortened']
+        self.assertEqual([event['chars'] for event in cuts], [len(original)] * len(cuts))
+        self.assertGreaterEqual(len(cuts), 2)
+        final = prompts[-1][-1]['content']
+        self.assertEqual(final.count('characters removed'), 1)  # one marker, not a cut of a cut
+        removed = int(re.search(r'(\d+) characters removed', final).group(1))
+        marker = context_budget.SHORTENED_MARKER.format(removed)
+        self.assertEqual(len(final) - len(marker) + removed, len(original))
 
     def test_overflow_that_cannot_be_trimmed_stops_the_loop(self):
         def infer(client, model, messages):
