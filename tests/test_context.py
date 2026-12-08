@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import math
+import re
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -216,6 +217,28 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(budget.overflowed(context_budget.ContextOverflow('x', None, 2048), refused, 0), 2048 - 512)
         self.assertEqual(budget.overflowed(context_budget.ContextOverflow('x', None, 65536), refused, 0), 1536)
 
+    def test_a_server_context_caps_the_limit_but_never_raises_it(self):
+        budget = context_budget.ContextBudget(12000)
+        self.assertTrue(budget.cap(8192))
+        self.assertEqual(budget.limit, 8192 - 2048)
+        self.assertFalse(budget.cap(262144))  # larger than the configured budget: no change
+        self.assertEqual(budget.limit, 6144)
+        unlimited = context_budget.ContextBudget(0)
+        self.assertTrue(unlimited.cap(32768))
+        self.assertEqual(unlimited.limit, 32768 - context_budget.RESPONSE_RESERVE_TOKENS)
+
+    def test_shorten_keeps_both_ends_and_a_floor(self):
+        text = 'HEAD-' + 'm' * 5000 + '-TAIL'
+        short = context_budget.shorten(text, 0.25)
+        self.assertTrue(short.startswith('HEAD-') and short.endswith('-TAIL'))
+        self.assertLessEqual(len(short), len(text) // 4)
+        removed = int(re.search(r'\[\.\.\. (\d+) characters removed', short).group(1))
+        marker = context_budget.SHORTENED_MARKER.format(removed)
+        self.assertEqual(len(short) - len(marker) + removed, len(text))  # the count is exact
+        self.assertIsNone(context_budget.shorten(text, 0.05))  # fewer than MIN_RESULT_CHARS would remain
+        self.assertIsNone(context_budget.shorten('', 1.0))
+        self.assertIsNone(context_budget.shorten(text, -1.0))
+
     def test_overflow_without_counts_shrinks_below_the_refused_prompt(self):
         budget = context_budget.ContextBudget(0)  # no configured limit: the first overflow sets one
         prompt = HEAD + [text(12000)]
@@ -262,6 +285,14 @@ class OverflowLoopTests(unittest.TestCase):
             except agent.ContextOverflow as exc:
                 outcome = exc
         return outcome, events
+
+    def run_loop_limited(self, infer, steps, output):
+        """run_loop with MAX_CONTEXT_TOKENS as patched by the caller (run_loop disables it)."""
+        events, self.executed = [], []
+        options = agent.LoopOptions(execute=lambda c: (0, f'Exit code: 0\n{output}'), verify=lambda: (False, ''),
+                                    infer=infer, steps=steps, record=events.append)
+        with patch.object(agent, 'MAX_HISTORY_MESSAGES', 100), contextlib.redirect_stdout(io.StringIO()):
+            return agent.run_agent_loop(None, 'fake', 'Investigate', options), events
 
     def test_refused_prompt_is_trimmed_and_retried(self):
         prompts = []
@@ -313,14 +344,76 @@ class OverflowLoopTests(unittest.TestCase):
                 return agent.Reply(command(len(prompts)), False, sum(map(agent.estimate_tokens, messages)) + 300)
             return agent.Reply(command(99, 'should-not-run'), False, 900)  # every retry truncated too
 
-        # Outputs large enough that even the newest exchange alone gets a truncation verdict.
-        outcome, events = self.run_loop(infer, steps=6, output='x' * 15000)
+        # Outputs large enough that even the newest exchange alone gets a truncation verdict, and
+        # not shortened (the server here truncates whatever it gets).
+        with patch.object(context_budget, 'MIN_RESULT_CHARS', 10 ** 6):
+            outcome, events = self.run_loop(infer, steps=6, output='x' * 15000)
         self.assertIsInstance(outcome, agent.ContextOverflow)
         self.assertTrue(outcome.truncated)
         self.assertEqual(self.executed, ['cmd1', 'cmd2', 'cmd3'])
         overflows = [event for event in events if event['kind'] == 'context_overflow']
         self.assertTrue(overflows and all(event['reply_discarded'] for event in overflows))
         self.assertLessEqual(len(overflows), agent.OVERFLOW_RETRIES + 1)
+
+    def test_server_context_length_lowers_the_limit_before_sending(self):
+        prompts, contexts = [], iter([None, 2048])  # Ollama reports it once the model is loaded
+
+        def infer(client, model, messages):
+            prompts.append(list(messages))  # the loop extends its list afterwards
+            return agent.Reply(command(len(prompts)), False)
+
+        events = []
+        options = agent.LoopOptions(execute=lambda c: (0, 'Exit code: 0\n' + 'y' * 3000), verify=lambda: (False, ''),
+                                    infer=infer, steps=4, record=events.append, context=lambda: next(contexts, 2048))
+        with patch.object(agent, 'MAX_HISTORY_MESSAGES', 100), contextlib.redirect_stdout(io.StringIO()):
+            agent.run_agent_loop(None, 'fake', 'Investigate', options)
+        learned = [event for event in events if event['kind'] == 'context_length']
+        self.assertEqual([(e['step'], e['context_tokens'], e['limit']) for e in learned], [(2, 2048, 1536)])
+        self.assertLess(len(prompts[-1]), 2 + 2 * 3)  # older exchanges left the window to fit
+        self.assertEqual(events[-1]['context_limit'], 1536)
+
+    def test_an_oversized_newest_result_is_shortened_to_fit(self):
+        prompts = []
+
+        def infer(client, model, messages):
+            prompts.append(list(messages))  # the loop extends its list afterwards
+            return agent.Reply(command(len(prompts)), False)
+
+        output = 'START ' + 'z' * 20000 + ' END'
+        with patch.object(agent, 'MAX_CONTEXT_TOKENS', 3000):
+            outcome, events = self.run_loop_limited(infer, steps=2, output=output)
+        self.assertEqual(outcome, agent.Outcome.EXHAUSTED)
+        result = prompts[1][-1]['content']
+        self.assertTrue(result.startswith('Exit code: 0') and result.endswith(' END'))
+        self.assertIn("characters removed to fit the model's context window", result)
+        shortened = next(event for event in events if event['kind'] == 'result_shortened')
+        self.assertEqual((shortened['step'], shortened['kept_chars']), (2, len(result)))
+        self.assertLessEqual(next(e for e in events if e['kind'] == 'context' and e['step'] == 2)
+                             ['estimated_prompt_tokens'], 3000)
+
+    def test_the_task_message_is_never_shortened(self):
+        options = agent.LoopOptions(execute=Mock(), verify=Mock(), infer=Mock()).resolved()
+        with patch.object(agent, 'MAX_CONTEXT_TOKENS', 500):
+            state = agent.Conversation('T' * 30000, options)
+        self.assertGreater(state.budget.excess(state.prompt(), state.schemas()), 0)
+        self.assertIsNone(state.shortened_result())
+        state.fit(1)
+        self.assertEqual(state.messages[1]['content'], 'T' * 30000)
+
+    def test_a_refused_newest_result_is_shortened_instead_of_stopping(self):
+        prompts = []
+
+        def infer(client, model, messages):
+            prompts.append(list(messages))  # the loop extends its list afterwards
+            if len(prompts) == 2:
+                raise agent.ContextOverflow('refused', 9000, 4096)
+            return agent.Reply(command(len(prompts)), False)
+
+        outcome, events = self.run_loop(infer, steps=2, output='w' * 20000)
+        self.assertEqual(outcome, agent.Outcome.EXHAUSTED)
+        self.assertEqual([e['kind'] for e in events if e['kind'] in ('context_overflow', 'result_shortened')],
+                         ['context_overflow', 'result_shortened'])
+        self.assertLess(len(prompts[2][-1]['content']), 20000)
 
     def test_overflow_that_cannot_be_trimmed_stops_the_loop(self):
         def infer(client, model, messages):

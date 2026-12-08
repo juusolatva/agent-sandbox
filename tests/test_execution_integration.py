@@ -105,7 +105,7 @@ class DockerBoundaryTests(unittest.TestCase):
             "print('MARKERS', os.path.exists('/tmp/normal'), os.path.exists('/tmp/timeout'))\n")
         root = Path(__file__).resolve().parents[1]
         # Compose mounts the loop's modules the same way (docker-compose.prepared.yml).
-        mounts = [arg for name in ('agent.py', 'context_budget.py')
+        mounts = [arg for name in ('agent.py', 'context_budget.py', 'sandbox_shell.py')
                   for arg in ('--mount', f'type=bind,src={root / name},dst=/opt/sandbox/{name},readonly')]
         results = {}
         for reap in ('0', '1'):  # '0' proves the markers would appear without the sweep.

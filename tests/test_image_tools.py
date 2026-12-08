@@ -57,7 +57,7 @@ class ImageToolTests(unittest.TestCase):
     def test_agent_is_copied_only_into_the_compose_target(self):
         # Copying it into base would rebuild every language image whenever it changes.
         stages = re.split(r'^(?=FROM )', DOCKERFILE, flags=re.MULTILINE)
-        for name in ('agent.py', 'context_budget.py'):
+        for name in ('agent.py', 'context_budget.py', 'sandbox_shell.py'):
             copy = re.compile(rf'^COPY [^\n]*\b{re.escape(name)} [^\n]*/opt/sandbox/', re.MULTILINE)
             with_file = [(re.match(r'FROM \S+(?: AS (\S+))?', stage).group(1) or 'unnamed')
                          for stage in stages if stage.startswith('FROM ') and copy.search(stage)]

@@ -272,12 +272,16 @@ Each run writes controller-owned artifacts under `artifacts/runs/<run-id>/`
   (including the `max_history_messages`, `max_context_tokens`,
   `max_summary_chars`, and `model_notes_chars` context limits), model, endpoint,
   outcome (`stop_reason` `context_overflow` when the prompt cannot fit the
-  server's context), the number of commands executed, and baseline/candidate
-  verification states.
+  server's context), the server's loaded context length when it reports one
+  (`server`, `server_context_tokens`), the number of commands executed, and
+  baseline/candidate verification states.
 - `events.jsonl`: validated command results, assistant action messages (with the
   server's `prompt_tokens`), and context accounting: a `context` event per
-  request (estimated and reported prompt tokens, current limit), `condensed`
-  events with the record lines of trimmed steps, and `context_overflow` events
+  request (estimated and reported prompt tokens, current limit), a
+  `context_length` event when the server's loaded context lowers the limit,
+  `condensed` events with the record lines of trimmed steps, `result_shortened`
+  events (original and kept characters of a command result cut to fit), and
+  `context_overflow` events
   (`reply_discarded` is true when the server answered a silently truncated
   prompt: the assistant event just before it was logged but not acted on).
 - `history.json`: the final condensed record (all retained lines, the omitted
@@ -416,7 +420,7 @@ so model commands see a system Python without them:
 │          sandbox (non-root UID 1000)    │
 │  • Runs agent.py inside container       │
 │  • Attached ONLY to `sandbox_net`       │
-│  • Mounts ./workspace (rw), agent.py(ro)│
+│  • Mounts ./workspace (rw), loop (ro)   │
 └───────────────────┬─────────────────────┘
                     │ http://llm-gateway:1234/v1
                     ▼  (sandbox_net: internal, isolated)
@@ -511,9 +515,18 @@ SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
   context length. A truncation reported again on a retry is refused the same
   way, so no action from a truncated prompt runs; a server whose counts are not
   prompt sizes (for example, only uncached tokens) therefore stops the run with
-  `context_overflow`. When even the task plus the newest exchange do not fit,
-  the run stops with `context_overflow`; load the model with a larger context
-  (Ollama `num_ctx` or `OLLAMA_CONTEXT_LENGTH`, LM Studio's context length).
+  `context_overflow`. When even the task plus the newest exchange (its result
+  shortened as described below) do not fit, the run stops with
+  `context_overflow`; load the model with a larger context (Ollama `num_ctx` or
+  `OLLAMA_CONTEXT_LENGTH`, LM Studio's context length). Before sending, the host
+  controller asks the server for the model's loaded context length (LM Studio's
+  `/api/v0/models`, Ollama's `/api/ps` once the first request has loaded the
+  model; up to 3 bounded probes) and lowers the limit to it, minus the same room
+  for the reply, so a prompt is trimmed before Ollama would silently truncate
+  it. Other servers, and routers that expose only `/v1`, report nothing and keep
+  `MAX_CONTEXT_TOKENS`. When the newest command result alone does not fit, it is
+  shortened to its start and end around a marker (keeping at least 400
+  characters) instead of the run stopping.
 - **Model notes (`MODEL_NOTES_CHARS`, off by default):** A positive value adds
   an `update_notes` tool (and a `<notes>...</notes>` text action) whose text,
   up to that many characters, replaces the model's notes. The notes stay in the
@@ -532,7 +545,7 @@ SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
 | `OPENAI_API_KEY` | `local` | Host controller API key, read from the host shell. Compose always passes the dummy `local` and never forwards real credentials into the sandbox, so use the host controller for servers that require authentication |
 | `MAX_ITERATIONS` | `20` | Max steps per task (`0` = unlimited) |
 | `MAX_HISTORY_MESSAGES` | `24` | Sliding window size in messages (`0` disables) |
-| `MAX_CONTEXT_TOKENS` | `12000` | Prompt-token budget, tool schemas included, calibrated with the server's reported usage; overflow reports can only lower it (`0` disables it until the server reports an overflow) |
+| `MAX_CONTEXT_TOKENS` | `12000` | Prompt-token budget, tool schemas included, calibrated with the server's reported usage; the server's loaded context length (host controller, LM Studio and Ollama) and overflow reports can only lower it (`0` leaves it to them) |
 | `MAX_SUMMARY_CHARS` | `3000` | Condensed record cap for trimmed steps (`0` disables) |
 | `MODEL_NOTES_CHARS` | `0` | Cap for the model's own notes (`update_notes`); `0` disables the tool |
 | `COMMAND_TIMEOUT` | `30` | Legacy Compose timeout in seconds per shell command (`agent.py`); `sandbox.py run` uses the manifest `timeout` or `--command-timeout` |

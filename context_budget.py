@@ -102,17 +102,36 @@ def raise_overflow(exc: Exception) -> None:
 MAX_REPORTED_TOKENS = 2 ** 31  # larger counts are not prompt sizes (and overflow float division)
 
 
-def prompt_tokens(response) -> int | None:
-    """The reply's usage.prompt_tokens when it is a plausible positive integer; servers are untrusted."""
-    value = getattr(getattr(response, "usage", None), "prompt_tokens", None)
+# A command result too large for the prompt keeps its start and end around this marker;
+# results that would keep fewer than MIN_RESULT_CHARS are not shortened.
+SHORTENED_MARKER = "\n[... {} characters removed to fit the model's context window ...]\n"
+MIN_RESULT_CHARS = 400
+
+
+def shorten(text: str, share: float) -> str | None:
+    """text cut to about share of its length, its start and end kept around SHORTENED_MARKER;
+    None when fewer than MIN_RESULT_CHARS of it would remain."""
+    half = (int(len(text) * share) - len(SHORTENED_MARKER) - 8) // 2
+    if half * 2 < MIN_RESULT_CHARS:
+        return None
+    return f"{text[:half]}{SHORTENED_MARKER.format(len(text) - 2 * half)}{text[-half:]}"
+
+
+def plausible_tokens(value) -> int | None:
+    """value when it is a plausible positive token count; servers are untrusted."""
     valid = isinstance(value, int) and not isinstance(value, bool) and 0 < value < MAX_REPORTED_TOKENS
     return value if valid else None
+
+
+def prompt_tokens(response) -> int | None:
+    """The reply's usage.prompt_tokens when it is a plausible count."""
+    return plausible_tokens(getattr(getattr(response, "usage", None), "prompt_tokens", None))
 
 
 class ContextBudget:
     """Prompt-token accounting for one loop, from the server's own counts.
 
-    Each reply's usage.prompt_tokens is split into exact per-message counts: messages already
+    Each reply's usage.prompt_tokens is split into per-message counts: messages already
     measured keep theirs, and the remainder belongs to the messages sent for the first time
     (and the head: system prompt, task view, and tool schemas). Only content not yet sent is
     estimated, with estimate_tokens scaled by the largest recent ratio of measured tokens to
@@ -149,6 +168,10 @@ class ContextBudget:
     def expect(self, prompt: list[dict], schemas: int) -> int:
         """Expected prompt tokens: measured where possible, conservatively estimated elsewhere."""
         return self.head_tokens(head_estimate(prompt, schemas)) + sum(map(self.tokens, prompt[2:]))
+
+    def excess(self, prompt: list[dict], schemas: int) -> int:
+        """Expected tokens of prompt over the limit (0 when it fits or there is no limit)."""
+        return max(0, self.expect(prompt, schemas) - self.limit) if self.limit > 0 else 0
 
     def calibrate(self, ratio: float) -> None:
         self.ratios = (self.ratios + [min(MAX_SCALE, max(MIN_SCALE, ratio))])[-SCALE_HISTORY:]
@@ -239,13 +262,24 @@ class ContextBudget:
             self.attribute(prompt, schemas, overflow.prompt_tokens)  # an exact count of the refused prompt
         context = overflow.context_tokens
         if overflow.truncated:
-            ceiling = context  # the server demonstrably kept this many tokens and replied
+            self.lower(context)  # the server demonstrably kept this many tokens and replied
         elif context:
-            ceiling = context - min(RESPONSE_RESERVE_TOKENS, context // 4)
+            self.cap(context)
         else:
-            ceiling = self.expect(prompt, schemas) * 3 // 4
-        self.limit = min(self.limit, ceiling) if self.limit > 0 else ceiling
+            self.lower(self.expect(prompt, schemas) * 3 // 4)
         return self.limit
+
+    def cap(self, context: int) -> bool:
+        """Fit prompts in a server context of context tokens, with room for the reply; return
+        whether that lowered the limit."""
+        return self.lower(context - min(RESPONSE_RESERVE_TOKENS, context // 4))
+
+    def lower(self, ceiling: int) -> bool:
+        """Lower the limit to ceiling (the limit never rises); return whether it changed."""
+        if 0 < self.limit <= ceiling:
+            return False
+        self.limit = ceiling
+        return True
 
 
 def head_estimate(prompt: list[dict], schemas: int) -> int:

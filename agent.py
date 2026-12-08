@@ -12,9 +12,7 @@ import itertools
 import json
 import math
 import os
-import selectors
 import signal
-import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -22,8 +20,9 @@ from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import NamedTuple
 
-from context_budget import (CHARS_PER_TOKEN, ContextBudget, ContextOverflow, error_detail, estimate_tokens,
+from context_budget import (CHARS_PER_TOKEN, ContextBudget, ContextOverflow, error_detail, estimate_tokens, shorten,
                             prompt_tokens, raise_overflow, schema_tokens)
+import sandbox_shell
 
 try:
     from openai import APITimeoutError, OpenAI
@@ -68,12 +67,7 @@ MAX_NOTES = 200
 COMMAND_TIMEOUT = env_number("COMMAND_TIMEOUT", 30, minimum=1)
 VERIFY_CMD = os.environ.get("VERIFY_CMD", "").strip()
 CONTINUOUS = os.environ.get("CONTINUOUS", "0").strip().lower() in {"1", "true", "yes"}
-MAX_OUTPUT_CHARS = 8000
 MAX_ACTION_CHARS = 32000
-WORKSPACE = os.environ.get("WORKSPACE", "/home/agent/workspace")
-# Legacy Compose only: kill every process left by earlier actions before the next one.
-PROC = "/proc"
-REAP_STRAYS = os.environ.get("SANDBOX_REAP_STRAYS", "0").strip().lower() in {"1", "true", "yes"}
 LLM_TIMEOUT = env_number("LLM_TIMEOUT", 120.0, float, minimum=1)
 
 
@@ -170,138 +164,9 @@ def get_active_model() -> str:
     sys.exit(1)
 
 
-def parent_pid(pid: int, proc: str = PROC) -> int:
-    """Parent PID from /proc/<pid>/stat (the command name may contain spaces or parens)."""
-    with open(f"{proc}/{pid}/stat") as stream:
-        return int(stream.read().rsplit(")", 1)[1].split()[1])
-
-
-def protected_pids(proc: str = PROC, self_pid: int | None = None) -> set[int]:
-    """This process and its ancestors, which a stray sweep must never signal."""
-    keep, pid = set(), self_pid or os.getpid()
-    while pid > 0 and pid not in keep:
-        keep.add(pid)
-        try:
-            pid = parent_pid(pid, proc)
-        except (OSError, ValueError, IndexError):
-            break
-    return keep
-
-
-def signal_others(keep: set[int], proc: str = PROC, kill=os.kill) -> int:
-    """SIGKILL every listed process outside keep; return how many were signalled."""
-    signalled = 0
-    for entry in os.listdir(proc):
-        if not entry.isdigit() or int(entry) in keep:
-            continue
-        try:
-            kill(int(entry), signal.SIGKILL)
-            signalled += 1
-        except (ProcessLookupError, PermissionError):
-            pass
-    return signalled
-
-
-def reap_strays(proc: str = PROC, kill=os.kill, self_pid: int | None = None) -> int:
-    """Kill every process except this one and its ancestors; return how many were signalled.
-
-    The legacy Compose loop reuses one container for every action, so a command
-    that escapes its process group (setsid, daemonizing) would otherwise keep
-    running into later actions and verification. Only safe inside that
-    container's PID namespace, so it runs only when SANDBOX_REAP_STRAYS is set.
-    """
-    keep = protected_pids(proc, self_pid)
-    total = 0
-    for _ in range(10):  # Repeat: a stray may fork while it is being swept.
-        signalled = signal_others(keep, proc, kill)
-        total += signalled
-        if not signalled:
-            break
-    return total
-
-
-def ready_chunks(selector, deadline: float, command: str):
-    """Chunks from streams ready before the deadline; streams at EOF are unregistered.
-
-    Raises TimeoutExpired at once (not lazily) when the deadline has passed.
-    """
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise subprocess.TimeoutExpired(command, COMMAND_TIMEOUT)
-    return read_ready(selector, min(remaining, 0.1))
-
-
-def read_ready(selector, timeout: float):
-    for key, _ in selector.select(timeout):
-        chunk = os.read(key.fileobj.fileno(), 65536)
-        if chunk:
-            yield chunk
-        else:
-            selector.unregister(key.fileobj)
-
-
-def retain(retained: bytearray, chunk: bytes) -> bool:
-    """Keep what fits within MAX_OUTPUT_CHARS; return whether part of the chunk was cut."""
-    available = MAX_OUTPUT_CHARS - len(retained)
-    retained.extend(chunk[:available])
-    return len(chunk) > available
-
-
-def drain_output(process, command: str) -> tuple[bytearray, bool]:
-    """Read merged output until EOF within COMMAND_TIMEOUT; return (retained, truncated)."""
-    retained, truncated = bytearray(), False
-    deadline = time.monotonic() + COMMAND_TIMEOUT
-    with selectors.DefaultSelector() as selector:
-        selector.register(process.stdout, selectors.EVENT_READ)
-        while selector.get_map():
-            for chunk in ready_chunks(selector, deadline, command):
-                truncated |= retain(retained, chunk)
-        process.wait(timeout=max(0.001, deadline - time.monotonic()))
-    return retained, truncated
-
-
-def stop_process_group(process) -> None:
-    """Kill the command's process group (including background children) and reap it."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-    process.stdout.close()
-
-
 def execute_bash(command: str, label: str = "sandbox $") -> tuple[int, str]:
-    """Drain merged output with bounded storage and clean up the process group."""
-    if REAP_STRAYS:
-        reap_strays()
-    print(f"\n[{label}] {command}")
-    retained, truncated = bytearray(), False
-    process = None
-    try:
-        process = subprocess.Popen(
-            ["/bin/bash", "-c", command], cwd=WORKSPACE,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-        retained, truncated = drain_output(process, command)
-        returncode = process.returncode
-        status = f"Exit code: {returncode}"
-    except subprocess.TimeoutExpired:
-        returncode = 124
-        status = f"Error: Command timed out after {COMMAND_TIMEOUT} seconds."
-    except Exception as exc:
-        returncode = 1
-        status = f"Error executing command: {exc}"
-    finally:
-        if process is not None:
-            stop_process_group(process)
-        if REAP_STRAYS:
-            reap_strays()
-    output = retained.decode("utf-8", errors="replace").strip() or "(no output)"
-    full_output = f"{status}\n{output}"
-    if truncated:
-        full_output += "\n... [output truncated]"
-    print(full_output)
-    return returncode, full_output
+    """Run a command in the sandbox workspace within COMMAND_TIMEOUT (see sandbox_shell)."""
+    return sandbox_shell.execute_bash(command, label, COMMAND_TIMEOUT)
 
 
 def check_verification_gate() -> tuple[bool, str]:
@@ -650,8 +515,8 @@ class LoopOptions:
     execute(command) -> (code, output) runs a command, verify() -> (passed, output) checks a
     completion, infer(client, model, messages) -> Reply queries the model (raising
     ContextOverflow for an over-long prompt), record(event) receives the loop's context and
-    history events, text_actions says that infer sends no tool schemas, and steps <= 0 means
-    no step limit.
+    history events, text_actions says that infer sends no tool schemas, context() returns the
+    server's loaded context length when known (None otherwise), and steps <= 0 means no step limit.
     """
     execute: Callable | None = None
     verify: Callable | None = None
@@ -660,6 +525,7 @@ class LoopOptions:
     record: Callable | None = None
     notepad: Notepad | None = None
     text_actions: bool = False
+    context: Callable[[], int | None] | None = None
 
     def resolved(self) -> "LoopOptions":
         # Looked up at call time, so each loop gets fresh inference state and notes.
@@ -667,7 +533,8 @@ class LoopOptions:
                        verify=self.verify or check_verification_gate,
                        infer=self.infer or resilient_inference(),
                        steps=MAX_ITERATIONS if self.steps is None else self.steps,
-                       record=self.record or (lambda _event: None), notepad=Notepad())
+                       record=self.record or (lambda _event: None), notepad=Notepad(),
+                       context=self.context or (lambda: None))
 
 
 def dispatch(name: str, args: dict, options: LoopOptions) -> tuple[bool, str]:
@@ -795,7 +662,35 @@ class Conversation:
             self.record({"kind": "condensed", "step": step, "lines": lines})
 
     def can_shrink(self) -> bool:
-        return len(split_history(self.messages, self.reserve(), self.budget)[0]) < len(self.messages)
+        return len(split_history(self.messages, self.reserve(), self.budget)[0]) < len(self.messages) \
+            or self.shortened_result() is not None
+
+    def shortened_result(self) -> str | None:
+        """The newest command result cut to fit the limit, or None when the prompt fits, the
+        newest message is the task, or too little of the result would remain."""
+        newest = self.messages[-1] if len(self.messages) > 2 else {}  # results follow the task
+        excess = self.budget.excess(self.prompt(), self.schemas())
+        if excess <= 0 or newest.get("role") not in ("tool", "user"):
+            return None
+        tokens = max(1, self.budget.tokens(newest))
+        return shorten(newest.get("content") or "", (tokens - excess) / tokens)
+
+    def fit(self, step: int) -> None:
+        """Trim the window to the limit, then shorten the newest result if it alone is too large
+        (instead of sending a prompt the server would refuse or truncate)."""
+        self.trim(step)
+        shortened = self.shortened_result()
+        if shortened is not None:
+            chars = len(self.messages[-1].get("content") or "")
+            self.messages[-1] = dict(self.messages[-1], content=shortened)  # a new message: measured afresh
+            self.record({"kind": "result_shortened", "step": step, "chars": chars, "kept_chars": len(shortened)})
+
+    def learn_context(self, step: int) -> None:
+        """Lower the limit to the server's loaded context once the server reports it."""
+        tokens = self.options.context()
+        if tokens and self.budget.cap(tokens):
+            self.record({"kind": "context_length", "step": step, "context_tokens": tokens,
+                         "limit": self.budget.limit})
 
     def prompt(self) -> list[dict]:
         return with_notes(self.messages, self.notes, self.notepad)
@@ -804,7 +699,8 @@ class Conversation:
         """Query the model with the trimmed prompt, trimming further and retrying while the server
         reports that the prompt exceeds its context; raise ContextOverflow when nothing is left to trim."""
         for attempt in itertools.count():
-            self.trim(step)
+            self.learn_context(step)
+            self.fit(step)
             prompt, schemas = self.prompt(), self.schemas()
             expected = self.budget.expect(prompt, schemas)  # before this reply measures the prompt
             try:

@@ -61,6 +61,7 @@ services:
       # Read-only mounts for the agent loop so the LLM cannot overwrite its own harness
       - ./agent.py:/opt/sandbox/agent.py:ro
       - ./context_budget.py:/opt/sandbox/context_budget.py:ro
+      - ./sandbox_shell.py:/opt/sandbox/sandbox_shell.py:ro
       # Shared workspace where the LLM can create, modify, and execute files
       - ./workspace:/home/agent/workspace
     networks:
