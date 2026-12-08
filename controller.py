@@ -13,13 +13,14 @@ import time
 import uuid
 
 import agent
+from context_budget import RESPONSE_RESERVE_TOKENS
 import inference
 from investigation import RepetitionGuard, Stalled
 from execution import Capture, Worker, transfer, verify
 
-MAX_RESPONSE_TOKENS = 4096
+MAX_RESPONSE_TOKENS = RESPONSE_RESERVE_TOKENS  # overflow recovery keeps this room for the reply
 # Host code whose bytes decide how a run behaves; recorded as result.json's runtime_hash.
-RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'inference.py', 'investigation.py',
+RUNTIME_FILES = ('controller.py', 'execution.py', 'agent.py', 'context_budget.py', 'inference.py', 'investigation.py',
                  'campaign.py', 'sandbox.py', 'docker/transfer.py')
 
 
@@ -183,18 +184,36 @@ class RunSession:
     def infer(self, client, model, messages):
         bounded = DeadlineClient(client, self.deadline)
         if self.text_actions:
-            response = bounded.create(model=model, messages=agent.flatten_messages_for_fallback(messages))
-            msg, fallback = agent.first_message(response), True
+            reply = self.infer_text(bounded, model, messages)
         else:
-            msg, fallback = agent.call_llm_resilient(bounded, model, messages)
-            # After a fallback the server cannot parse native tools; use text actions from now on.
-            self.text_actions = self.result['text_actions_fallback'] = fallback
-        if msg is not None:
-            self.evidence.event({'kind': 'assistant', 'message': msg.model_dump(), 'fallback': fallback})
+            reply = agent.call_llm_resilient(bounded, model, messages, self.fall_back)
+        if reply.message is not None:
+            self.evidence.event({'kind': 'assistant', 'message': reply.message.model_dump(),
+                                 'fallback': reply.fallback, 'prompt_tokens': reply.prompt_tokens})
         elif bounded.last_error:
             self.result['error'] = bounded.last_error
             self.evidence.event({'kind': 'inference_error', 'error': bounded.last_error})
-        return msg, fallback
+        return reply
+
+    def fall_back(self):
+        """The server cannot parse native tools; use text actions from now on."""
+        self.text_actions = self.result['text_actions_fallback'] = True
+
+    @staticmethod
+    def infer_text(bounded, model, messages):
+        try:
+            response = bounded.create(model=model, messages=agent.flatten_messages_for_fallback(messages))
+        except Exception as exc:
+            agent.raise_overflow(exc)
+            raise
+        return agent.Reply(agent.first_message(response), True, agent.prompt_tokens(response))
+
+    def loop_event(self, event):
+        """Loop events go to events.jsonl; the final history state becomes history.json."""
+        if event.get('kind') == 'history':
+            self.evidence.save('history.json', event)
+        else:
+            self.evidence.event(event)
 
     def snapshot_original(self):
         self.before = self.worker.export()
@@ -204,7 +223,8 @@ class RunSession:
         """Run the agent loop with logs captured, always retaining the candidate snapshot."""
         with (self.evidence.path / 'controller.log').open('w') as log, \
                 contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-            options = agent.LoopOptions(execute=self.execute, verify=self.gate, infer=self.infer, steps=steps)
+            options = agent.LoopOptions(execute=self.execute, verify=self.gate, infer=self.infer, steps=steps,
+                                        record=self.loop_event, text_actions=self.text_actions)
             try:
                 outcome = agent.run_agent_loop(client, model, task, options)
             except BaseException:
@@ -259,7 +279,8 @@ def initial_result(record, request, command_timeout):
             'llm_timeout': agent.LLM_TIMEOUT, 'max_response_tokens': MAX_RESPONSE_TOKENS,
             'max_response_bytes': inference.MAX_RESPONSE_BYTES,
             'max_history_messages': agent.MAX_HISTORY_MESSAGES, 'max_context_tokens': agent.MAX_CONTEXT_TOKENS,
-            'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'commands': 0, 'text_actions_fallback': False,
+            'max_summary_chars': agent.MAX_SUMMARY_CHARS, 'model_notes_chars': agent.MODEL_NOTES_CHARS,
+            'commands': 0, 'text_actions_fallback': False,
             'status': 'failed', 'image': record['image'], 'source_hash': record['source_hash'],
             'verification_hash': record['verification_hash'], 'task': request.task, 'steps': request.steps,
             'timeout': request.timeout, 'text_actions': request.text_actions,
@@ -293,6 +314,8 @@ def record_failure(result, exc):
     result['error'] = str(exc)[:4000]
     if isinstance(exc, Stalled):
         result['stop_reason'] = 'repeated_command'
+    elif isinstance(exc, agent.ContextOverflow):
+        result['stop_reason'] = 'context_overflow'
 
 
 def run(record, request, artifact_root, client=None):

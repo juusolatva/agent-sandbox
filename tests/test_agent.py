@@ -32,7 +32,7 @@ def message(content='', arguments=None, name='run_bash', reasoning=''):
 class AgentTests(unittest.TestCase):
     def run_loop(self, responses, gate=(True, '')):
         with patch.object(agent, 'MAX_ITERATIONS', len(responses)), \
-             patch.object(agent, 'call_llm_resilient', side_effect=[(m, False) for m in responses]), \
+             patch.object(agent, 'call_llm_resilient', side_effect=[agent.Reply(m, False) for m in responses]), \
              patch.object(agent, 'execute_bash', return_value=(0, 'ok')) as execute, \
              patch.object(agent, 'check_verification_gate', return_value=gate), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -144,7 +144,7 @@ class AgentTests(unittest.TestCase):
         client = Mock()
         client.chat.completions.create.side_effect = RuntimeError('connection refused')
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), (None, False))
+            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), agent.Reply(None, False))
         self.assertEqual(client.chat.completions.create.call_count, 1)
 
     def test_parser_failure_uses_text_fallback(self):
@@ -153,7 +153,7 @@ class AgentTests(unittest.TestCase):
         client.chat.completions.create.side_effect = [RuntimeError('peg-native parser'),
             types.SimpleNamespace(choices=[types.SimpleNamespace(message=reply)])]
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), (reply, True))
+            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), agent.Reply(reply, True))
         self.assertNotIn('tools', client.chat.completions.create.call_args.kwargs)
 
     def test_sdk_timeout_ends_fallback_retries(self):
@@ -162,7 +162,7 @@ class AgentTests(unittest.TestCase):
                                                       FakeAPITimeoutError('Request timed out')]
         with patch.object(agent.time, 'sleep') as sleep, \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), (None, True))
+            self.assertEqual(agent.call_llm_resilient(client, 'fake', []), agent.Reply(None, True))
         self.assertEqual(client.chat.completions.create.call_count, 2)
         sleep.assert_not_called()
 
@@ -314,7 +314,7 @@ class AgentTests(unittest.TestCase):
             index = len(seen)
             action = message('', json.dumps({'command': f'cmd{index}'}))
             action.tool_calls[0].id = f'c{index}'
-            return action, False
+            return agent.Reply(action, False)
 
         with patch.object(agent, 'MAX_HISTORY_MESSAGES', 4), patch.object(agent, 'MAX_CONTEXT_TOKENS', 0), \
              contextlib.redirect_stdout(io.StringIO()):

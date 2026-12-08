@@ -26,8 +26,8 @@ RUN --mount=type=secret,id=proxy_ca \
     mkdir -p /home/agent/workspace && chown -R agent:agent /home/agent
 USER agent
 WORKDIR /home/agent/workspace
-# agent.py is not copied here, so editing it does not rebuild every language image:
-# Compose bind-mounts it, and the sandbox target below copies it.
+# agent.py and context_budget.py are not copied here, so editing them does not rebuild every
+# language image: Compose bind-mounts them, and the sandbox target below copies them.
 ENTRYPOINT ["/opt/sandbox/venv/bin/python", "-u", "/opt/sandbox/agent.py"]
 
 FROM base AS cpp
@@ -89,4 +89,4 @@ ENTRYPOINT ["python3", "-I", "/opt/gateway.py"]
 
 # Preserve docker compose build's default target.
 FROM base AS sandbox
-COPY --chmod=444 agent.py /opt/sandbox/agent.py
+COPY --chmod=444 agent.py context_budget.py /opt/sandbox/

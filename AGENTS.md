@@ -19,10 +19,15 @@ server (such as LM Studio, Ollama, llama.cpp, or vLLM). It supports C/C++
   It replaces the pool of the pinned `httpx` transport, so check it when
   upgrading `openai`/`httpx`; `inference.unsupported()` refuses other major lines
   (SDK 3.x ships its own HTTP client).
+- `context_budget.py`: Prompt-token accounting calibrated by the server's
+  `usage.prompt_tokens` (`ContextBudget`), and parsing of context-overflow errors
+  (`ContextOverflow`). Standard library only; Compose mounts it next to `agent.py`.
 - `execution.py`: Disposable `--network none` worker and read-only verifier
   containers (`Worker`, `verify`, `bounded_process`).
 - `agent.py`: Action parsing/validation (`run_bash`, `finish_task`, `<bash>`,
-  `<done>`), bounded history/token trimming, condensed trimmed-step record, and
+  `<done>`), bounded history trimming with server-calibrated token accounting
+  (`ContextBudget`, overflow and silent-truncation recovery), condensed
+  trimmed-step record, opt-in model notes (`update_notes`), and
   legacy Compose container loop.
 - `campaign.py` & `investigation.py`: Persistent target queue, locking, stall and
   repeated-command detection, untrusted finding proposal import, operator
@@ -138,16 +143,21 @@ and only stop when it passes.
 
 The items below are proposed future work and are **not** implemented yet:
 
-1. **Model-persisted investigation summaries & exact tokenization:**
-   Persist the condensed history record to run artifacts and evaluate
-   model-written or structured investigation state outside the sliding window.
-   Replace the approximate character-per-token budget (`MAX_CONTEXT_TOKENS`)
-   with tokenizer-aware accounting that includes tool schemas.
-2. **Real-project evaluation of condensed history:**
-   Benchmark `MAX_SUMMARY_CHARS=3000` vs `MAX_SUMMARY_CHARS=0` in controlled A/B
-   runs on 5k–30k LOC projects with known historical bugs, measuring command
-   repeat ratio, distinct commands, accepted completions, and blind evidence
-   quality.
+1. **Exact pre-request token counts:**
+   Token accounting is calibrated after the fact from `usage.prompt_tokens`
+   (Ollama and LM Studio have no tokenize endpoint). Where a server offers one,
+   count before sending: llama.cpp `/apply-template` + `/tokenize`, vLLM
+   `/tokenize` with messages and tools. Also consider trimming an oversized
+   newest tool result instead of stopping with `context_overflow`.
+2. **Real-project evaluation of condensed history and model notes:**
+   Benchmark `MAX_SUMMARY_CHARS=3000` vs `MAX_SUMMARY_CHARS=0`, and
+   `MODEL_NOTES_CHARS=0` vs a positive cap, in controlled A/B runs on 5k–30k LOC
+   projects with known historical bugs, measuring command repeat ratio,
+   distinct commands, accepted completions, and blind evidence quality
+   (`events.jsonl` and `history.json` hold the per-run data). A smoke run on a
+   small fixture (December 2026; `qwen3:4b` on Ollama and `qwen3.5-9b` on LM
+   Studio, `MAX_CONTEXT_TOKENS=4000`) showed models under 10B rarely call
+   `update_notes` (once in 6 runs with it enabled), so evaluate larger models.
 3. **Additional offline vulnerability & fuzzing tools:**
    Integrate `govulncheck`, `cargo-audit`, and `pip-audit` using mirrored local
    vulnerability databases (for reachability/audit semantics beyond OSV

@@ -50,6 +50,7 @@ services:
       - MAX_HISTORY_MESSAGES=${MAX_HISTORY_MESSAGES:-24}
       - MAX_CONTEXT_TOKENS=${MAX_CONTEXT_TOKENS:-12000}
       - MAX_SUMMARY_CHARS=${MAX_SUMMARY_CHARS:-3000}
+      - MODEL_NOTES_CHARS=${MODEL_NOTES_CHARS:-0}
       - COMMAND_TIMEOUT=${COMMAND_TIMEOUT:-30}
       - LLM_TIMEOUT=${LLM_TIMEOUT:-120}
       - VERIFY_CMD=${VERIFY_CMD:-}
@@ -57,8 +58,9 @@ services:
       # One container serves every action; kill processes earlier actions left behind.
       - SANDBOX_REAP_STRAYS=1
     volumes:
-      # Read-only mount for the agent loop script so the LLM cannot overwrite its own harness
+      # Read-only mounts for the agent loop so the LLM cannot overwrite its own harness
       - ./agent.py:/opt/sandbox/agent.py:ro
+      - ./context_budget.py:/opt/sandbox/context_budget.py:ro
       # Shared workspace where the LLM can create, modify, and execute files
       - ./workspace:/home/agent/workspace
     networks:
