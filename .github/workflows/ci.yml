@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly, so a quiet main still has a run within the Actions retention period:
+    # without one, the README badge shows "no status".
+    - cron: '20 5 * * 1'
 permissions:
   contents: read
 jobs:

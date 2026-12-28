@@ -114,10 +114,11 @@ and only stop when it passes.
 
 - `ci.yml` (jobs `test`, `compose`, `smoke`, and SonarQube `analysis`) and
   `osv-scanner.yml` run on GitHub-hosted `ubuntu-latest` runners. `ci.yml`
-  triggers on pushes to `main` and on pull requests (including forks), so
-  branches pushed without a PR get no CI. Do not move them to self-hosted runners while the repository is
-  public: pull requests can change workflow files and run arbitrary code on the
-  runner.
+  triggers on pushes to `main`, on pull requests (including forks), and weekly on
+  `main` to keep a retained run for the README badge. Branches pushed without a
+  PR get no CI. Do not move these workflows to
+  self-hosted runners while the repository is public: pull requests can change
+  workflow files and run arbitrary code on the runner.
 - Fork pull requests get no `SONAR_TOKEN`, so the SonarQube job runs the tests
   but skips the scan step.
 - The `ci.yml` `test` job installs a pinned, checksum-verified `osv-scanner` and
