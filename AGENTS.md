@@ -114,7 +114,8 @@ and only stop when it passes.
 
 - `ci.yml` (jobs `test`, `compose`, `smoke`, and SonarQube `analysis`) and
   `osv-scanner.yml` run on GitHub-hosted `ubuntu-latest` runners. `ci.yml`
-  triggers on pushes to `main` and on pull requests (including forks), so
+  triggers on pushes to `main`, on pull requests (including forks), and weekly on
+  `main` (so the README badge keeps a retained run to report), so
   branches pushed without a PR get no CI. Do not move them to self-hosted runners while the repository is
   public: pull requests can change workflow files and run arbitrary code on the
   runner.
