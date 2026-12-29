@@ -33,7 +33,8 @@ server (such as LM Studio, Ollama, llama.cpp, or vLLM). It supports C/C++
   oversized newest result), condensed trimmed-step record, opt-in model notes
   (`update_notes`), and legacy Compose container loop.
 - `sandbox_shell.py`: The legacy loop's in-container command execution (bounded
-  output, timeout, process-group cleanup, `SANDBOX_REAP_STRAYS` sweep).
+  output, timeout, process-group cleanup, `SANDBOX_REAP_STRAYS` sweep), and
+  `printable()`, which every print of untrusted text goes through.
   Standard library only; Compose mounts it next to `agent.py`.
 - `campaign.py` & `investigation.py`: Persistent target queue, locking, stall and
   repeated-command detection, untrusted finding proposal import, operator

@@ -1,0 +1,2 @@
+# CI-only tools; requirements-ci.txt is the hashed lock.
+coverage==7.16.2

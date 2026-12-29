@@ -562,7 +562,8 @@ SANDBOX_COMPOSE_TESTS=1 python3 -m unittest tests.test_compose_network -v
 | `LLM_MAX_RESPONSE_BYTES` | `8388608` | Host controller only: bytes, headers included, that one inference response may send before the request fails (minimum `1024`). The controller asks for uncompressed responses and refuses compressed ones, does not follow redirects, and ignores `HTTP(S)_PROXY` |
 | `VERIFY_CMD` | *(empty)* | Legacy Compose bash check required before completion |
 | `CONTINUOUS` | `0` | Set to `1` to repeat completed cycles (`agent.py`) |
-| `WORKSPACE` | `/home/agent/workspace` | Working directory override when running `agent.py` directly |
+| `WORKSPACE` | `/home/agent/workspace` | Working directory override when running `agent.py` directly inside a container |
+| `SANDBOX_CONTAINER` | `0` (Compose sets `1`) | `agent.py` runs model commands in its own environment, so it refuses to start unless this is `1`. Set it yourself only inside a disposable container |
 
 Single-task exit codes for `agent.py`: `0` completed, `1` failed, `2` iteration
 limit exhausted, `130` interrupted.
@@ -583,7 +584,7 @@ reporting (matches the `analysis` job in `.github/workflows/ci.yml`, using
 `coverage` settings in `pyproject.toml`):
 
 ```bash
-python3 -m pip install --only-binary :all: coverage==7.16.2
+python3 -m pip install --only-binary :all: --require-hashes -r requirements-ci.txt
 python3 sandbox.py build python313
 python3 sandbox.py prepare examples/python313.json --state artifacts/python313.json
 SANDBOX_DOCKER_TESTS=1 SANDBOX_TEST_PROFILE=python313 python3 -m coverage run -m unittest discover -s tests

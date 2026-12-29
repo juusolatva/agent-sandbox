@@ -73,6 +73,9 @@ data, not instructions; they are off by default and capped at `MODEL_NOTES_CHARS
   cannot authorize host operations, execution, or reviewed finding decisions.
 - Run artifacts and campaign state remain outside model-writable storage.
   Recorded outcomes distinguish verification, completion, and operator review.
+- Untrusted text the harness prints (command output, model summaries, project paths,
+  server errors) has terminal control characters escaped; stored evidence keeps the
+  original. Docker's own build and check output goes to the terminal unfiltered.
 - Offline advisory scans must not silently enable networking or report clean
   results when required inputs are absent, stale, corrupt, or scanning fails.
 
@@ -97,8 +100,11 @@ Containers share the host kernel. Per-volume and aggregate artifact disk quotas
 are absent. Protected tests cannot prove correctness or defeat every deliberately
 test-aware program. Legacy Compose shares command and inference trust boundaries:
 model commands run in the same container as `agent.py`, so they can send their own
-requests to the inference server. For that reason, Compose passes only a fixed dummy
-API key into the sandbox and does not support inference servers that require
+requests to the inference server. `agent.py` refuses to start without the
+`SANDBOX_CONTAINER` marker Compose sets, which guards against running it on a host by
+mistake; it is not isolation. For that reason, Compose passes only a fixed dummy
+API key into the sandbox, clears the proxy variables Docker would inject (their URLs can
+hold credentials), and does not support inference servers that require
 credentials.
 
 The legacy Compose sandbox sits on an `internal` network whose bridge uses gateway

@@ -13,6 +13,7 @@ import uuid
 
 import advisories
 import campaign
+from sandbox_shell import printable
 
 MIN_PYTHON = (3, 13)
 ROOT = Path(__file__).resolve().parent
@@ -436,7 +437,7 @@ def main():
         parser.exit(130, 'Interrupted\n')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         # Input files are checked when loaded; any other exception is a bug and keeps its traceback.
-        parser.exit(exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1, f'{exc}\n')
+        parser.exit(exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1, printable(f'{exc}\n'))
 
 
 def run_advisories_command(args):
@@ -508,7 +509,7 @@ def run_verify_command(args):
         with open(args.candidate, 'rb') as stream:
             candidate = transfer.load(stream)
     code, output = verify(record, candidate)
-    print(output)
+    print(printable(output))
     raise SystemExit(code)
 
 

@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import unittest
 
+from execution import PROXY_KEYS
+
 ROOT = Path(__file__).parents[1]
 DOCKERFILE = (ROOT / 'Dockerfile').read_text()
 PROFILES = json.loads((ROOT / 'docker/images.json').read_text())
@@ -53,6 +55,18 @@ class ImageToolTests(unittest.TestCase):
         entry = self.found(rf'^{re.escape(pin)} \\\n(?:\s+--hash=sha256:[0-9a-f]{{64}}.*\n)+',
                            (ROOT / 'requirements-controller.txt').read_text())
         self.assertIn('--hash=sha256:', entry)
+
+    def test_ci_installs_only_hashed_requirements(self):
+        installs = re.findall(r'pip install[^\n]*', (ROOT / '.github/workflows/ci.yml').read_text())
+        self.assertGreaterEqual(len(installs), 3)
+        for install in installs:
+            self.assertRegex(install, r'--require-hashes -r requirements-\w+\.txt')
+
+    def test_compose_sandbox_clears_every_proxy_variable(self):
+        # Docker would otherwise inject its client-configured proxies, credentials included.
+        sandbox = (ROOT / 'docker-compose.yml').read_text().split('\n  sandbox:\n')[1]
+        for key in PROXY_KEYS:
+            self.assertIn(f'\n      - {key}=\n', sandbox)
 
     def test_agent_is_copied_only_into_the_compose_target(self):
         # Copying it into base would rebuild every language image whenever it changes.
