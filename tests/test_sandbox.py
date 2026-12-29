@@ -44,6 +44,11 @@ class PreparationTests(unittest.TestCase):
             (base / 'project/checks').mkdir(parents=True)
             (base / 'project-checks').mkdir()
             (base / 'link').symlink_to('project/checks')
+            (base / 'project/link-out').symlink_to('../project-checks')
+            (base / 'project/link-absolute').symlink_to(base / 'project-checks')
+            (base / 'project-link').symlink_to('project')
+            (base / 'chained').symlink_to('project/link-out')
+            (base / 'checks-link').symlink_to(base / 'project-checks')
             manifest = base / 'project.json'
 
             def load(checks):
@@ -52,10 +57,13 @@ class PreparationTests(unittest.TestCase):
                     'verification': {'source': checks, 'command': 'true'}}))
                 return sandbox.load_project(manifest)
 
-            for checks in ('project', 'project/checks', 'project-checks/../project/checks', 'link'):
+            for checks in ('project', 'project/checks', 'project-checks/../project/checks', 'link',
+                           'project/link-out', 'project/link-absolute', 'project-link/link-out', 'chained'):
                 with self.subTest(checks=checks), self.assertRaisesRegex(ValueError, 'outside the project source'):
                     load(checks)
-            load('project-checks')
+            for checks in ('project-checks', 'checks-link', 'project/../project-checks'):
+                with self.subTest(checks=checks):
+                    load(checks)
 
     def test_examples_resolve(self):
         for manifest in (sandbox.ROOT / 'examples').glob('*.json'):

@@ -95,15 +95,33 @@ def validate_verification(base, verification, source):
         raise ValueError('verification requires source and command')
     if not campaign.has_text(verification, 'source', 'command'):
         raise ValueError('verification fields must be nonempty strings')
-    check_verification_source((base / verification['source']).resolve(), source)
+    check_verification_source(base / verification['source'], source)
 
 
 def check_verification_source(checks, source):
-    """Both paths are resolved. Project files are untrusted, so the checks must not come from there."""
+    """Project files are untrusted, so neither the checks nor a link to them may be there."""
     if not checks.is_dir():
         raise ValueError('Verification source directory does not exist')
-    if checks.is_relative_to(source):
+    if checks.resolve().is_relative_to(source) or follows_link_inside(checks, source):
         raise ValueError('Verification source must be outside the project source, which is untrusted')
+
+
+def follows_link_inside(path, directory):
+    """Whether resolving path follows a link inside directory (a resolved path).
+
+    path must exist, so its links cannot form a loop.
+    """
+    current, parts = Path(), list(reversed(path.parts))
+    while parts:
+        part = parts.pop()
+        step = current.parent if part == '..' else current / part
+        if not step.is_symlink():
+            current = step
+            continue
+        if step.is_relative_to(directory):
+            return True
+        parts.extend(reversed(step.readlink().parts))  # an absolute target starts again from the root
+    return False
 
 
 def load_project(path):
