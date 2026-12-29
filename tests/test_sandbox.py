@@ -38,6 +38,33 @@ class PreparationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sandbox.load_project(manifest)
 
+    def test_verification_must_be_outside_the_project_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / 'project/checks').mkdir(parents=True)
+            (base / 'project-checks').mkdir()
+            (base / 'link').symlink_to('project/checks')
+            (base / 'project/link-out').symlink_to('../project-checks')
+            (base / 'project/link-absolute').symlink_to(base / 'project-checks')
+            (base / 'project-link').symlink_to('project')
+            (base / 'chained').symlink_to('project/link-out')
+            (base / 'checks-link').symlink_to(base / 'project-checks')
+            manifest = base / 'project.json'
+
+            def load(checks):
+                manifest.write_text(json.dumps({
+                    'name': 'p', 'source': 'project', 'profile': 'python313', 'check': 'true',
+                    'verification': {'source': checks, 'command': 'true'}}))
+                return sandbox.load_project(manifest)
+
+            for checks in ('project', 'project/checks', 'project-checks/../project/checks', 'link',
+                           'project/link-out', 'project/link-absolute', 'project-link/link-out', 'chained'):
+                with self.subTest(checks=checks), self.assertRaisesRegex(ValueError, 'outside the project source'):
+                    load(checks)
+            for checks in ('project-checks', 'checks-link', 'project/../project-checks'):
+                with self.subTest(checks=checks):
+                    load(checks)
+
     def test_examples_resolve(self):
         for manifest in (sandbox.ROOT / 'examples').glob('*.json'):
             config, source = sandbox.load_project(manifest)

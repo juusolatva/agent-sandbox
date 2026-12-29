@@ -87,7 +87,7 @@ def has_verification_fields(verification):
     return isinstance(verification, dict) and set(verification) == {'source', 'command'}
 
 
-def validate_verification(base, verification):
+def validate_verification(base, verification, source):
     """Validate an optional protected-verification section relative to the manifest."""
     if verification is None:
         return
@@ -95,8 +95,33 @@ def validate_verification(base, verification):
         raise ValueError('verification requires source and command')
     if not campaign.has_text(verification, 'source', 'command'):
         raise ValueError('verification fields must be nonempty strings')
-    if not (base / verification['source']).resolve().is_dir():
+    check_verification_source(base / verification['source'], source)
+
+
+def check_verification_source(checks, source):
+    """Project files are untrusted, so neither the checks nor a link to them may be there."""
+    if not checks.is_dir():
         raise ValueError('Verification source directory does not exist')
+    if checks.resolve().is_relative_to(source) or follows_link_inside(checks, source):
+        raise ValueError('Verification source must be outside the project source, which is untrusted')
+
+
+def follows_link_inside(path, directory):
+    """Whether resolving path follows a link inside directory (a resolved path).
+
+    path must exist, so its links cannot form a loop.
+    """
+    current, parts = Path(), list(reversed(path.parts))
+    while parts:
+        part = parts.pop()
+        step = current.parent if part == '..' else current / part
+        if not step.is_symlink():
+            current = step
+            continue
+        if step.is_relative_to(directory):
+            return True
+        parts.extend(reversed(step.readlink().parts))  # an absolute target starts again from the root
+    return False
 
 
 def load_project(path):
@@ -106,7 +131,7 @@ def load_project(path):
     source = (path.parent / config['source']).resolve()
     if not source.is_dir():
         raise ValueError(f'Source directory does not exist: {source}')
-    validate_verification(path.parent, config.get('verification'))
+    validate_verification(path.parent, config.get('verification'), source)
     return config, source
 
 

@@ -170,6 +170,12 @@ are read-only; emit build artifacts and caches to `/tmp` (`HOME`, `GOCACHE`, and
 `CARGO_TARGET_DIR` point to `/tmp`, while `GOPATH` and `CARGO_HOME` retain
 prepared dependencies).
 
+`verification.source` must be outside the project's `source` directory: project
+files are untrusted, so `prepare` refuses checks that come from there or are
+reached through a link there. Write the manifest and the checks yourself. A
+manifest or checks that came with a project let its author decide what counts as
+passing.
+
 Preparation requires both the workspace `check` and protected `verification`
 baselines to pass before saving the state JSON. Keep critical assertions in the
 protected verification directory so edits to mutable workspace tests cannot
