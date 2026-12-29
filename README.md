@@ -41,7 +41,7 @@ Trust boundaries and security invariants are documented in
   `sandbox.py campaign resume`):
   ```bash
   python3 -m venv .venv
-  .venv/bin/python -m pip install --require-hashes -r requirements-controller.txt
+  .venv/bin/python -m pip install --only-binary :all: --require-hashes -r requirements-controller.txt
   ```
 - **Optional:** [OSV-Scanner](https://google.github.io/osv-scanner/) `2.x` on
   `PATH` for offline dependency advisory scanning (`sandbox.py advisories scan`)
