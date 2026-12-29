@@ -3,7 +3,7 @@ ARG PYTHON_IMAGE=python:3.13.18-slim-trixie
 # Toolchain images use the same Debian release (trixie) as the base their binaries are copied into.
 ARG GO_IMAGE=golang:1.27.3-trixie
 ARG RUST_IMAGE=rust:1.99.1-slim-trixie
-ARG NODE_IMAGE=node:24.22.1-trixie-slim
+ARG NODE_IMAGE=node:24.24.0-trixie-slim
 FROM ${GO_IMAGE} AS go-source
 FROM ${RUST_IMAGE} AS rust-source
 FROM ${NODE_IMAGE} AS node-source

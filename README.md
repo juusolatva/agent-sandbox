@@ -58,7 +58,7 @@ Trust boundaries and security invariants are documented in
 | `rust` | Rust 1.99.1 | `clippy`, `rustfmt` |
 | `python313` | Python 3.13.18 | `Ruff 0.17.1`, `Hypothesis 6.170.1` |
 | `python314` | Python 3.14.10 | `Ruff 0.17.1`, `Hypothesis 6.170.1` |
-| `node` | Node.js 24.22.1 | `ESLint 10.13.0` |
+| `node` | Node.js 24.24.0 | `ESLint 10.13.0` |
 
 Bundled example projects declare minimum toolchains: Node.js `>=24.22.1`
 (`engines`), Go `1.26` (`go` directive), and Rust `1.88` (`rust-version`). Go
