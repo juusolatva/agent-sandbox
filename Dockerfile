@@ -72,7 +72,7 @@ RUN --mount=type=secret,id=proxy_ca \
     npm install --global --ignore-scripts --no-audit --no-fund eslint@10.13.0 && npm cache clean --force
 USER agent
 
-# Build with PYTHON_IMAGE=python:3.14.10-slim-trixie (see docker/images.json) for the 3.14 environment.
+# Build with PYTHON_IMAGE=python:3.14.11-slim-trixie (see docker/images.json) for the 3.14 environment.
 FROM base AS python
 USER root
 RUN --mount=type=secret,id=proxy_ca \
