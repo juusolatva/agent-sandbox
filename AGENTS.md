@@ -5,7 +5,7 @@
 This repository runs local-LLM correctness and security investigations inside
 hardened, offline Docker containers using any OpenAI-compatible inference
 server (such as LM Studio, Ollama, llama.cpp, or vLLM). It supports C/C++
-(GCC 12 and Clang 19), Go 1.27, Rust 1.99, Python 3.13/3.14, and Node.js 24.22.1.
+(GCC 12 and Clang 19), Go 1.27, Rust 1.99, Python 3.13/3.14, and Node.js 24.24.0.
 
 ## Architecture Overview
 
