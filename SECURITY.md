@@ -17,7 +17,9 @@ Do not assume the primary workflow's isolation applies to Compose.
 The local operator controls manifests, verification policy, task selection,
 inference endpoints, prepared-state files, and artifact/campaign directories.
 These inputs require operator ownership; project-supplied configuration is not
-trusted merely because it has the expected filename or schema.
+trusted merely because it has the expected filename or schema. Preparation
+refuses a verification directory inside the project source, but it cannot tell
+who wrote a manifest.
 
 Treat project files, dependencies and build scripts, command output, model
 responses, candidate snapshots, lockfiles, and finding reports as untrusted.
