@@ -22,6 +22,9 @@ import urllib.request
 import uuid
 import zipfile
 
+from execution import Capture, bounded_process, container_isolation_args
+from sandbox_shell import printable
+
 SOURCE = 'https://osv-vulnerabilities.storage.googleapis.com'
 ECOSYSTEMS = ('Go', 'PyPI', 'crates.io', 'npm')
 METADATA = 'metadata.json'
@@ -30,6 +33,9 @@ MAX_DATABASE_BYTES = 1 << 30
 MAX_LOCKFILE_BYTES = 5 << 20
 MAX_LOCKFILES = 200
 MAX_TOTAL_LOCKFILE_BYTES = 64 << 20
+MAX_INVENTORY_BYTES = 1 << 20
+MAX_ARCHIVE_BYTES = MAX_TOTAL_LOCKFILE_BYTES + (4 << 20)  # lockfiles, inventory and tar framing
+DISCOVERY_TIMEOUT = 120
 INVENTORY = '.sandbox-inventory.json'
 DEFAULT_MAX_AGE_DAYS = 7
 WORKSPACE = '/home/agent/workspace'
@@ -146,15 +152,25 @@ def snapshot_age_days(metadata, now=None):
 
 # Runs inside the prepared image with python3 -I. It reports every recognised lockfile
 # it leaves out, so the host can mark discovery incomplete instead of reporting clean.
+# Records past max_records bytes are only counted, and the count is itself reported.
 DISCOVERY_SCRIPT = r"""
 import io, json, os, stat, sys, tarfile
 options = json.loads(sys.argv[1])
 names, pruned = set(options['names']), set(options['pruned'])
 found, omitted, errors, total = [], [], [], 0
+recorded = unlisted = 0
+def note(records, entry):
+    global recorded, unlisted
+    size = len(json.dumps(entry)) + 2
+    if recorded + size > options['max_records']:
+        unlisted += 1
+        return
+    recorded += size
+    records.append(entry)
 def recognised(name):
     return name in names or (name.startswith('requirements') and name.endswith('.txt'))
 def failed(error):
-    errors.append(f'{os.path.relpath(error.filename or ".", options["root"])}: {error.strerror}')
+    note(errors, f'{os.path.relpath(error.filename or ".", options["root"])}: {error.strerror}')
 for directory, dirs, files in os.walk(options['root'], onerror=failed):
     dirs[:] = sorted(d for d in dirs if d not in pruned)
     for name in sorted(files):
@@ -177,10 +193,12 @@ for directory, dirs, files in os.walk(options['root'], onerror=failed):
         elif total + info.st_size > options['max_total']:
             reason = f'lockfiles exceed {options["max_total"]} bytes in total'
         if reason:
-            omitted.append({'lockfile': relative, 'reason': reason})
+            note(omitted, {'lockfile': relative, 'reason': reason})
         else:
             found.append(relative)
             total += info.st_size
+if unlisted:
+    errors.append(f'{unlisted} more omissions or errors not listed')
 with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
     for relative in found:
         archive.add(os.path.join(options['root'], relative), arcname=relative, recursive=False)
@@ -198,28 +216,51 @@ class Lockfiles(NamedTuple):
     problems: list
 
 
+class ArchiveSink(Capture):
+    """Writes a container's stdout to a file, raising as soon as it passes limit bytes."""
+
+    def __init__(self, out, limit):
+        super().__init__(limit=limit, separate_errors=True)
+        self.out = out
+        self.size = 0
+
+    def add_output(self, chunk):
+        self.size += len(chunk)
+        if self.size > self.limit:
+            raise ValueError('Lockfile archive exceeds its size limit')
+        self.out.write(chunk)
+
+
 def run_discovery(image, archive):
-    """Write the image's recognised lockfiles to archive as a tar stream, without networking."""
-    from execution import container_isolation_args
+    """Write the image's recognised lockfiles to archive as a tar stream, without networking.
+
+    The image is untrusted, so the host enforces the size limit while it reads the stream.
+    """
     options = {'root': WORKSPACE, 'names': sorted(EXACT_LOCKFILES), 'pruned': list(PRUNED),
                'max_bytes': MAX_LOCKFILE_BYTES, 'max_files': MAX_LOCKFILES,
-               'max_total': MAX_TOTAL_LOCKFILE_BYTES, 'inventory': INVENTORY}
+               'max_total': MAX_TOTAL_LOCKFILE_BYTES, 'max_records': MAX_INVENTORY_BYTES // 2,
+               'inventory': INVENTORY}
     name = f'sandbox-advisories-{uuid.uuid4().hex}'
+    command = ['docker', 'run', '--name', name, '--rm', '--init', '--network', 'none',
+               '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+               '--memory', '1g', '--cpus', '1', '--pids-limit', '64', '--user', '1000:1000',
+               *container_isolation_args(), '--workdir', '/', '--entrypoint', 'python3',
+               image, '-I', '-c', DISCOVERY_SCRIPT, json.dumps(options)]
     try:
         with open(archive, 'wb') as out:
-            subprocess.run(['docker', 'run', '--name', name, '--rm', '--init', '--network', 'none',
-                            '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
-                            '--memory', '1g', '--cpus', '1', '--pids-limit', '64', '--user', '1000:1000',
-                            *container_isolation_args(), '--workdir', '/', '--entrypoint', 'python3',
-                            image, '-I', '-c', DISCOVERY_SCRIPT, json.dumps(options)],
-                           check=True, stdout=out, timeout=120)
+            sink = ArchiveSink(out, MAX_ARCHIVE_BYTES)
+            code, _ = bounded_process(command, DISCOVERY_TIMEOUT, capture=sink)
     finally:
+        # Ending the docker client does not stop its container.
         subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False, timeout=30)
+    if code:
+        reason = 'timed out' if code == 124 else f'exited with {code}'
+        raise ValueError(f'Lockfile discovery {reason}: {sink.error_text().strip()[-1000:]}')
 
 
 def is_inventory(member, relative):
-    return relative == INVENTORY and member.isfile() and member.size <= 1 << 20
+    return relative == INVENTORY and member.isfile() and member.size <= MAX_INVENTORY_BYTES
 
 
 def is_safe_lockfile(member):
@@ -285,8 +326,6 @@ def extract_lockfiles(image, destination):
     """
     archive = Path(destination) / 'lockfiles.tar'
     run_discovery(image, archive)
-    if archive.stat().st_size > MAX_TOTAL_LOCKFILE_BYTES + (4 << 20):
-        raise ValueError('Lockfile archive exceeds its size limit')
     root = Path(destination) / 'lockfiles'
     root.mkdir()
     unpacked = LockfileArchive(root)
@@ -446,4 +485,5 @@ def summarize(report):
             lines.append(f"{check['lockfile']}: UNAVAILABLE ({check['reason']})")
     if not report['checks']:
         lines.append('No recognised lockfiles found; dependency advisories were not checked.')
-    return '\n'.join(lines)
+    # One line per entry: a newline in a project path must not forge another entry.
+    return '\n'.join(printable(line).replace('\n', '\\n') for line in lines)

@@ -171,13 +171,49 @@ class AdvisoryTests(unittest.TestCase):
                 bundle.addfile(member, io.BytesIO(data))
         commands = []
 
-        def fake_docker(command, stdout=None, **kwargs):
+        def fake_run(command, _timeout, capture):
             commands.append(command)
-            if command[1] == 'run':
-                stdout.write(stream.getvalue())
+            capture.add_output(stream.getvalue())
+            return 0, ''
+
+        def fake_docker(command, **kwargs):
+            commands.append(command)
             return subprocess.CompletedProcess(command, 0)
-        with patch.object(advisories.subprocess, 'run', side_effect=fake_docker):
+        with patch.object(advisories, 'bounded_process', side_effect=fake_run), \
+             patch.object(advisories.subprocess, 'run', side_effect=fake_docker):
             return advisories.extract_lockfiles('sha256:image', self.directory), commands
+
+    def discover(self, script, limit=1000):
+        """Run discovery with a fake docker client on PATH; return its archive path and call log."""
+        client, log = self.directory / 'docker', self.directory / 'calls'
+        client.write_text(f'#!/bin/sh\necho "$1" >> {log}\n[ "$1" = run ] || exit 0\n{script}\n')
+        client.chmod(0o755)
+        archive = self.directory / 'discovered.tar'
+        with patch.dict(os.environ, {'PATH': f'{self.directory}:{os.environ["PATH"]}'}), \
+             patch.object(advisories, 'MAX_ARCHIVE_BYTES', limit):
+            try:
+                advisories.run_discovery('sha256:image', archive)
+            finally:
+                self.assertEqual(log.read_text().split(), ['run', 'rm'])  # always removed
+        return archive
+
+    def test_discovery_stops_an_endless_archive_at_the_limit(self):
+        with self.assertRaisesRegex(ValueError, 'size limit'):
+            self.discover('exec cat /dev/zero')
+        self.assertLessEqual((self.directory / 'discovered.tar').stat().st_size, 1000)
+
+    def test_discovery_keeps_stderr_out_of_the_archive_and_reports_failure(self):
+        self.assertEqual(self.discover('echo noise >&2; printf data').read_bytes(), b'data')
+        (self.directory / 'calls').unlink()
+        with self.assertRaisesRegex(ValueError, 'exited with 125: no such image'):
+            self.discover('echo no such image >&2; exit 125')
+
+    def test_summary_escapes_controls_and_newlines_in_project_paths(self):
+        self.fetch('Go')
+        report = self.report(lambda *a: {'status': 'scanned', 'vulnerabilities': []}, ('x: 0\n\x1b[2J/go.mod',))
+        summary = advisories.summarize(report)
+        self.assertNotIn('\x1b', summary)
+        self.assertIn('x: 0\\n\\x1b[2J/go.mod: 0 known advisories', summary)
 
     def test_extraction_keeps_only_regular_recognised_lockfiles(self):
         (root, found, problems), commands = self.extract(
@@ -231,7 +267,7 @@ class AdvisoryTests(unittest.TestCase):
         self.addCleanup(locked.chmod, 0o755)
         options = {'root': str(project), 'names': sorted(advisories.EXACT_LOCKFILES),
                    'pruned': list(advisories.PRUNED), 'max_bytes': 20, 'max_files': 200,
-                   'max_total': 1000, 'inventory': advisories.INVENTORY}
+                   'max_total': 1000, 'max_records': 10000, 'inventory': advisories.INVENTORY}
         output = subprocess.run([sys.executable, '-I', '-c', advisories.DISCOVERY_SCRIPT, json.dumps(options)],
                                 capture_output=True, check=True).stdout
         with tarfile.open(fileobj=io.BytesIO(output)) as bundle:
@@ -249,6 +285,13 @@ class AdvisoryTests(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(output)) as bundle:
             inventory = json.loads(bundle.extractfile(advisories.INVENTORY).read())
         self.assertTrue(any('more than 1 lockfiles' in item['reason'] for item in inventory['omitted']))
+        options.update(max_files=0, max_records=80)
+        output = subprocess.run([sys.executable, '-I', '-c', advisories.DISCOVERY_SCRIPT, json.dumps(options)],
+                                capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(output)) as bundle:
+            inventory = json.loads(bundle.extractfile(advisories.INVENTORY).read())
+        self.assertLessEqual(len(inventory['omitted']) + len(inventory['errors']), 2)
+        self.assertRegex(inventory['errors'][-1], r'^\d+ more omissions or errors not listed$')
 
     def test_refreshing_one_ecosystem_does_not_renew_another(self):
         old = advisories.utc_now() - datetime.timedelta(days=30)

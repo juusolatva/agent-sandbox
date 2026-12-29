@@ -55,6 +55,20 @@ services:
       - LLM_TIMEOUT=${LLM_TIMEOUT:-120}
       - VERIFY_CMD=${VERIFY_CMD:-}
       - CONTINUOUS=${CONTINUOUS:-0}
+      # agent.py refuses to run model commands without this marker.
+      - SANDBOX_CONTAINER=1
+      # Docker injects its client-configured proxies, whose URLs may hold credentials,
+      # unless every key is set. Keep in step with PROXY_KEYS in execution.py.
+      - HTTP_PROXY=
+      - http_proxy=
+      - HTTPS_PROXY=
+      - https_proxy=
+      - FTP_PROXY=
+      - ftp_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+      - NO_PROXY=
+      - no_proxy=
       # One container serves every action; kill processes earlier actions left behind.
       - SANDBOX_REAP_STRAYS=1
     volumes:

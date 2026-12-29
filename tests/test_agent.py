@@ -136,9 +136,34 @@ class AgentTests(unittest.TestCase):
     def test_single_task_exit_status(self):
         with patch.object(agent, 'OpenAI'), patch.object(agent, 'get_active_model', return_value='fake'), \
              patch.object(agent, 'CONTINUOUS', False), patch.object(sys, 'argv', ['agent.py', 'task']), \
+             patch.object(agent, 'IN_SANDBOX', True), \
              patch.object(agent, 'run_agent_loop', return_value=agent.Outcome.EXHAUSTED), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agent.main(), 2)
+
+    def test_main_refuses_to_run_outside_a_container(self):
+        errors = io.StringIO()
+        with patch.object(agent, 'IN_SANDBOX', False), patch.object(agent, 'OpenAI') as client, \
+             patch.object(agent, 'run_agent_loop') as loop, contextlib.redirect_stderr(errors):
+            self.assertEqual(agent.main(), 1)
+        client.assert_not_called()
+        loop.assert_not_called()
+        self.assertIn('SANDBOX_CONTAINER=1', errors.getvalue())
+
+    def test_printable_escapes_terminal_controls_only(self):
+        self.assertEqual(agent.printable('a\tb\r\nc é 漢'), 'a\tb\nc é 漢')
+        self.assertEqual(agent.printable('\x1b]52;c;eA==\x07\r\x9b\u202e\ud800'),
+                         '\\x1b]52;c;eA==\\x07\\x0d\\x9b\\u202e\\ud800')
+
+    def test_command_output_and_summary_print_without_terminal_controls(self):
+        printed = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, patch.object(agent.sandbox_shell, 'WORKSPACE', directory), \
+             contextlib.redirect_stdout(printed):
+            _, output = agent.execute_bash("printf '\\033[2J' # \x1b[8m")
+            agent.dispatch('finish_task', {'summary': 'ok\x1b[2J'}, agent.LoopOptions(verify=lambda: (True, '')))
+        self.assertIn('\x1b[2J', output)  # the model and the evidence keep the original
+        self.assertNotIn('\x1b', printed.getvalue())
+        self.assertIn('ok\\x1b[2J', printed.getvalue())
 
     def test_infrastructure_errors_do_not_trigger_parser_fallback(self):
         client = Mock()

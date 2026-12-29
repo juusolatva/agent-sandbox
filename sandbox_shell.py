@@ -1,11 +1,13 @@
 """Command execution inside the legacy Compose sandbox container, for agent.py.
 
 Each command runs under bash in its own session with merged, size-capped output and a
-timeout, and its process group is killed afterwards. With SANDBOX_REAP_STRAYS set, every
+timeout, and its process group is killed afterwards. Printed text has its terminal control
+characters escaped (printable), so untrusted output cannot drive the operator's terminal. With SANDBOX_REAP_STRAYS set, every
 other process in the container is killed before and after each command. Standard library
 only: Compose mounts it next to agent.py.
 """
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -16,6 +18,20 @@ WORKSPACE = os.environ.get("WORKSPACE", "/home/agent/workspace")
 # Legacy Compose only: kill every process left by earlier actions before the next one.
 PROC = "/proc"
 REAP_STRAYS = os.environ.get("SANDBOX_REAP_STRAYS", "0").strip().lower() in {"1", "true", "yes"}
+
+# C0 and C1 controls except newline and tab, bidirectional overrides, and lone surrogates
+# (which cannot be encoded, so printing one would raise).
+UNPRINTABLE = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]')
+
+
+def escape_character(match) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def printable(text) -> str:
+    """Untrusted text made safe for the operator's terminal; for display only, not evidence."""
+    return UNPRINTABLE.sub(escape_character, str(text).replace("\r\n", "\n"))
 
 
 def parent_pid(pid: int, proc: str = PROC) -> int:
@@ -123,7 +139,7 @@ def execute_bash(command: str, label: str, timeout: float) -> tuple[int, str]:
     bounded storage and clean up the process group."""
     if REAP_STRAYS:
         reap_strays()
-    print(f"\n[{label}] {command}")
+    print(printable(f"\n[{label}] {command}"))
     retained, truncated = bytearray(), False
     process = None
     try:
@@ -149,5 +165,5 @@ def execute_bash(command: str, label: str, timeout: float) -> tuple[int, str]:
     full_output = f"{status}\n{output}"
     if truncated:
         full_output += "\n... [output truncated]"
-    print(full_output)
+    print(printable(full_output))
     return returncode, full_output

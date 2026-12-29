@@ -23,6 +23,7 @@ from typing import NamedTuple
 from context_budget import (CHARS_PER_TOKEN, ContextBudget, ContextOverflow, error_detail, estimate_tokens, shorten,
                             prompt_tokens, raise_overflow, schema_tokens)
 import sandbox_shell
+from sandbox_shell import printable
 
 try:
     from openai import APITimeoutError, OpenAI
@@ -66,6 +67,9 @@ OVERFLOW_RETRIES = 3  # retries of one step after the server reports an over-lon
 MAX_NOTES = 200
 COMMAND_TIMEOUT = env_number("COMMAND_TIMEOUT", 30, minimum=1)
 VERIFY_CMD = os.environ.get("VERIFY_CMD", "").strip()
+# Set by docker-compose.yml. This loop runs model commands in its own environment, so main()
+# refuses to start without it; the host controller uses run_agent_loop with a worker instead.
+IN_SANDBOX = os.environ.get("SANDBOX_CONTAINER", "0").strip().lower() in {"1", "true", "yes"}
 CONTINUOUS = os.environ.get("CONTINUOUS", "0").strip().lower() in {"1", "true", "yes"}
 MAX_ACTION_CHARS = 32000
 LLM_TIMEOUT = env_number("LLM_TIMEOUT", 120.0, float, minimum=1)
@@ -425,9 +429,9 @@ def call_llm_resilient(client: OpenAI, model: str, messages: list[dict],
         raise_overflow(exc)
         err_detail = error_detail(exc)
         if "peg-native" not in err_detail.lower():
-            print(f"[!] Inference API error: {err_detail[:200]}", file=sys.stderr)
+            print(printable(f"[!] Inference API error: {err_detail[:200]}"), file=sys.stderr)
             return Reply(None, False)
-        print(f"    [info] Native tool parser error ({err_detail[:120]}...); falling back to text mode.")
+        print(printable(f"    [info] Native tool parser error ({err_detail[:120]}...); falling back to text mode."))
         if on_fallback:
             on_fallback()
         return call_llm_text(client, model, messages)
@@ -446,7 +450,7 @@ def call_llm_text(client: OpenAI, model: str, messages: list[dict]) -> Reply:
         except Exception as retry_exc:
             raise_overflow(retry_exc)
             if attempt == 3 or isinstance(retry_exc, TIMEOUT_ERRORS):
-                print(f"[!] Fallback API error: {retry_exc}", file=sys.stderr)
+                print(printable(f"[!] Fallback API error: {retry_exc}"), file=sys.stderr)
                 return Reply(None, True)
             time.sleep(1.0 * attempt)
     return Reply(None, True)
@@ -546,7 +550,7 @@ def dispatch(name: str, args: dict, options: LoopOptions) -> tuple[bool, str]:
         return False, options.notepad.update(args["notes"])
     passed, output = options.verify()
     if passed:
-        print(f"\n[Task Complete]: {args['summary']}")
+        print(printable(f"\n[Task Complete]: {args['summary']}"))
     return passed, output
 
 
@@ -726,7 +730,8 @@ class Conversation:
                 return reply
             # A truncated prompt still got a reply (already logged by the caller); it is not used.
             event = dict(self.budget.shrink(overflow, prompt, schemas), reply_discarded=overflow.truncated)
-            print(f"[!] Prompt exceeded the server's context ({overflow}); trimming to {event['limit']} tokens.")
+            print(printable(f"[!] Prompt exceeded the server's context ({overflow}); "
+                            f"trimming to {event['limit']} tokens."))
             self.record({"kind": "context_overflow", "step": step, **event})
             if attempt == OVERFLOW_RETRIES or not self.can_shrink():
                 raise overflow.unresolved()
@@ -759,6 +764,11 @@ def run_agent_loop(client: OpenAI, model: str, task: str, options: LoopOptions |
 
 
 def main() -> int:
+    if not IN_SANDBOX:
+        print("[!] agent.py runs model-chosen shell commands directly in this environment, with no isolation.\n"
+              "    Use `python3 sandbox.py run` or `docker compose run --rm sandbox` instead. Set\n"
+              "    SANDBOX_CONTAINER=1 only inside a disposable container.", file=sys.stderr)
+        return int(Outcome.FAILED)
     if OpenAI is None:
         raise RuntimeError("Install requirements-controller.txt to use inference")
     client = OpenAI(base_url=BASE_URL, api_key=API_KEY, timeout=LLM_TIMEOUT, max_retries=2)
@@ -777,10 +787,10 @@ def run_recovered(client: OpenAI, model: str, task: str) -> Outcome:
     try:
         return run_agent_loop(client, model, task)
     except ContextOverflow as exc:
-        print(f"\n[!] {exc}", file=sys.stderr)
+        print(printable(f"\n[!] {exc}"), file=sys.stderr)
         return Outcome.FAILED
     except Exception as exc:
-        print(f"\n[!] Unexpected error in task loop (recovered): {exc}", file=sys.stderr)
+        print(printable(f"\n[!] Unexpected error in task loop (recovered): {exc}"), file=sys.stderr)
         return Outcome.FAILED
 
 
