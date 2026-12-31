@@ -315,7 +315,6 @@ class ControllerRunTests(unittest.TestCase):
 
     def run_controller(self, responses, broken_after=None, server_get=None, **kwargs):
         from unittest.mock import Mock
-        import types
         workers = []
 
         def make_worker(*args, **kw):

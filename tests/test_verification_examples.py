@@ -39,7 +39,7 @@ for line in sys.stdin:
 ''')
             return subprocess.run([sys.executable, '-I', *flags, str(ROOT / 'check.py'),
                                    sys.executable, '-I', str(script)],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, timeout=60, check=False)
 
     def test_correct_candidate_passes(self):
         self.assertEqual(self.harness('def add(a, b):\n    return a + b\n'), 0)

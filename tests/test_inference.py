@@ -283,7 +283,7 @@ class BoundedTransportTests(SupportedSdkTestCase):
         server = self.serve('trickle_headers')
         client = self.connected(server)
         with patch.object(controller.agent, 'LLM_TIMEOUT', 30):
-            exc, error, elapsed = self.complete(client, 1.0)
+            exc, _, elapsed = self.complete(client, 1.0)
         self.assertEqual(type(exc).__name__, 'APITimeoutError')
         self.assertLess(elapsed, 3)
 

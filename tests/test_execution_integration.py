@@ -115,7 +115,7 @@ class DockerBoundaryTests(unittest.TestCase):
                  *mounts,
                  '--env', f'SANDBOX_REAP_STRAYS={reap}', '--env', 'WORKSPACE=/tmp',
                  '--entrypoint', 'python3', self.record['image'], '-c', script],
-                capture_output=True, text=True, timeout=60)
+                capture_output=True, text=True, timeout=60, check=False)
             results[reap] = next((line for line in result.stdout.splitlines() if line.startswith('MARKERS')),
                                  result.stdout + result.stderr)
         self.assertEqual(results['0'], 'MARKERS True True')
