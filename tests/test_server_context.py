@@ -70,7 +70,9 @@ class ParsingTests(unittest.TestCase):
 
     def test_server_root_drops_the_openai_path(self):
         for base, root in (('http://h:1234/v1', 'http://h:1234'), ('http://h:1234/v1/', 'http://h:1234'),
-                           ('http://h/proxy/v1', 'http://h/proxy'), ('http://h:8080', 'http://h:8080')):
+                           ('http://h/proxy/v1', 'http://h/proxy'), ('http://h:8080', 'http://h:8080'),
+                           # A host named v1 is not the /v1 path.
+                           ('http://v1/', 'http://v1'), ('http://v1/v1/', 'http://v1')):
             self.assertEqual(server_context.server_root(base), root)
 
 

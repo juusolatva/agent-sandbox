@@ -10,6 +10,7 @@ operator's inference host, PROBE_SECONDS each and PROBE_BUDGET seconds per run i
 replies are untrusted and can only lower the prompt limit.
 """
 import time
+from urllib.parse import urlsplit
 
 from context_budget import plausible_tokens
 import inference
@@ -22,7 +23,8 @@ MAX_PROBES = 3
 
 def server_root(base_url) -> str:
     """The server's root URL: the OpenAI-compatible base URL without its trailing /v1."""
-    return str(base_url).rstrip('/').removesuffix('/v1')
+    root = str(base_url).rstrip('/')
+    return root.removesuffix('/v1') if urlsplit(root).path.endswith('/v1') else root
 
 
 def entries(data, key):
