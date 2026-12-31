@@ -66,7 +66,7 @@ def patch_bytes(before, after):
         environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                        'GIT_CONFIG_SYSTEM': os.devnull}
         result = subprocess.run(GIT_DIFF, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=environment, timeout=30)
+                                env=environment, timeout=30, check=False)
         if result.returncode not in (0, 1):
             detail = result.stderr.decode('utf-8', errors='replace').strip()[-1000:]
             raise RuntimeError(f'Could not generate patch: {detail}')

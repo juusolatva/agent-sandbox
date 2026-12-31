@@ -217,6 +217,7 @@ class CliTests(unittest.TestCase):
             fetch.assert_called_once_with('snap', advisories.ECOSYSTEMS)
         code, _, stderr = self.invoke('advisories', 'fetch', 'snap', '--ecosystem', 'Hackage')
         self.assertEqual(code, 2)
+        self.assertIn('invalid choice', stderr)
 
     def test_advisories_scan_writes_report_and_maps_status(self):
         report = {'snapshot': {'fetched_at': 'x', 'age_days': 1, 'stale': False}, 'checks': [

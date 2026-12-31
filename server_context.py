@@ -22,8 +22,7 @@ MAX_PROBES = 3
 
 def server_root(base_url) -> str:
     """The server's root URL: the OpenAI-compatible base URL without its trailing /v1."""
-    root = str(base_url).rstrip('/')
-    return root[:-3] if root.endswith('/v1') else root
+    return str(base_url).rstrip('/').removesuffix('/v1')
 
 
 def entries(data, key):
