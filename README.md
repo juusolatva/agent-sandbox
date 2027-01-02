@@ -54,7 +54,7 @@ Trust boundaries and security invariants are documented in
 | Profile | Pinned Toolchain | Pre-installed Offline Analysis Tools |
 | :--- | :--- | :--- |
 | `cpp` | GCC 12, Clang 19 (Debian Trixie) | `clang-tidy-19`, ASan/UBSan, libFuzzer |
-| `go` | Go 1.27.3 | `Staticcheck v0.8.2`, `go vet`, `go test -fuzz` |
+| `go` | Go 1.27.5 | `Staticcheck v0.8.2`, `go vet`, `go test -fuzz` |
 | `rust` | Rust 1.99.1 | `clippy`, `rustfmt` |
 | `python313` | Python 3.13.18 | `Ruff 0.17.1`, `Hypothesis 6.170.1` |
 | `python314` | Python 3.14.11 | `Ruff 0.17.1`, `Hypothesis 6.170.1` |
